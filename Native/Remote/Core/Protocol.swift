@@ -78,6 +78,15 @@ struct SavedPC {
 // replace tickets or start API reads.
 final class MusicEnvelope {
     private var last: Double?
+    // Short peak history, oldest on the left. No oscillator or local audio.
+    private var bars = Array(repeating: 0.0, count: 7)
+
+    func waveform(at time: Double) -> [Double] {
+        guard fresh(at: time), let last else { return Array(repeating: 0, count: bars.count) }
+        let decay = exp(-max(0, time - last - 0.06) / 0.08)
+        return bars.map { $0 * decay }
+    }
+
     private var floorLevel = 0.0
     private var peak = 0.0
     private var smooth = 0.0
@@ -100,6 +109,7 @@ final class MusicEnvelope {
         peak = 0
         smooth = 0
         floorLevel = 0
+        bars = Array(repeating: 0, count: 7)
     }
 
     func accept(_ value: UInt8, at time: Double) {
@@ -112,6 +122,8 @@ final class MusicEnvelope {
         floorLevel += (x - floorLevel) * (1 - exp(-dt / 0.42))
         let gate = min(1, x / 0.05)
         let energy = gate * min(1, 0.35 * sqrt(x) + 1.12 * rise)
+        bars.removeFirst()
+        bars.append(min(1, 0.62 * sqrt(x) + 0.52 * energy))
         peak = max(energy, peak * exp(-dt / 0.15))
         smooth += (peak - smooth) * (1 - exp(-dt / 0.035))
         phase += dt * gate * (0.18 + 0.94 * smooth)
