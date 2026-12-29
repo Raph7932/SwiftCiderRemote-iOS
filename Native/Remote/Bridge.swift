@@ -1,0 +1,232 @@
+import Foundation
+import Security
+import UIKit
+
+enum PCKeychain {
+    private static var query: [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: "local.swiftcider.remote.pc",
+         kSecAttrAccount as String: "primary"]
+    }
+
+    static func load() throws -> SavedPC? {
+        var item = query
+        item[kSecReturnData as String] = true
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(item as CFDictionary, &result)
+        if status == errSecItemNotFound { return nil }
+        guard status == errSecSuccess, let bytes = result as? Data,
+              let pc = SavedPC(data: bytes) else { throw LinkError.storage }
+        return pc
+    }
+
+    static func save(_ pc: SavedPC) throws {
+        var item = query
+        item[kSecValueData as String] = pc.data
+        item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        guard SecItemAdd(item as CFDictionary, nil) == errSecSuccess,
+              try load()?.data == pc.data else { throw LinkError.storage }
+    }
+
+    static func remove() throws {
+        let status = SecItemDelete(query as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else { throw LinkError.storage }
+    }
+}
+
+enum LinkError: Error { case denied, invalid, storage }
+
+final class NoRedirects: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask,
+                    willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest,
+                    completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(nil)
+    }
+}
+
+@MainActor
+final class Bridge {
+    private let pairing: Pairing
+    private let session: URLSession
+    private var cookie: String?
+
+    private(set) var saved: SavedPC?
+
+    init(_ pairing: Pairing, saved: SavedPC? = nil) {
+        self.pairing = pairing
+        self.saved = saved
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.httpShouldSetCookies = false
+        config.httpCookieStorage = nil
+        config.urlCredentialStorage = nil
+        config.timeoutIntervalForResource = 620
+        session = URLSession(configuration: config, delegate: NoRedirects(), delegateQueue: nil)
+    }
+
+    func close() {
+        cookie = nil
+        session.invalidateAndCancel()
+    }
+
+    private func checked(_ response: URLResponse, type: String) throws -> HTTPURLResponse {
+        guard let http = response as? HTTPURLResponse else { throw LinkError.invalid }
+        if http.statusCode == 403 { throw LinkError.denied }
+        guard http.statusCode == 200, http.mimeType == type else { throw LinkError.invalid }
+        return http
+    }
+
+    func claim() async throws {
+        let data = Data("claim=\(pairing.claim)".utf8)
+        var request = pairing.request("claim", body: data)
+        if pairing.remember { request.setValue("1", forHTTPHeaderField: "X-Swift-Cider-Pair") }
+        let (_, response) = try await session.data(for: request)
+        let http = try checked(response, type: "text/html")
+        try Task.checkCancellation()
+        if pairing.remember {
+            guard let token = http.value(forHTTPHeaderField: "X-Swift-Cider-Device"),
+                  let pc = SavedPC(pairing, token: token) else { throw LinkError.invalid }
+            try PCKeychain.save(pc)
+            saved = pc
+            return
+        }
+        guard let value = Pairing.sessionCookie(http.value(forHTTPHeaderField: "Set-Cookie")) else {
+            throw LinkError.invalid
+        }
+        cookie = value
+    }
+
+    private func authenticated(_ path: String, body: Data? = nil) -> URLRequest {
+        saved?.request(path, body: body) ?? pairing.request(path, cookie: cookie, body: body)
+    }
+
+    private func read<T: Decodable>(_ request: URLRequest) async throws -> T {
+        let (data, response) = try await session.data(for: request)
+        _ = try checked(response, type: "application/json")
+        guard data.count <= 4_000_000 else { throw LinkError.invalid }
+        return try JSONDecoder().decode(T.self, from: data)
+    }
+
+    struct TimedRead {
+        let value: Snapshot
+        let workMS, sampleMS: Double?
+        let event: Bool
+    }
+
+    func snapshot(previous: Snapshot?, offset: Int?, event: Int, retryLyrics: String? = nil) async throws -> TimedRead {
+        var request = authenticated("state")
+        if let retryLyrics, retryLyrics == previous?.context {
+            request.setValue(retryLyrics, forHTTPHeaderField: "X-Retry-Lyrics")
+        }
+        request.setValue(previous?.revision ?? "none", forHTTPHeaderField: "X-Media-Revision")
+        request.setValue(offset.map { String($0) } ?? "current", forHTTPHeaderField: "X-Queue-Offset")
+        request.setValue(String(event), forHTTPHeaderField: "X-Event-Id")
+        let (data, response) = try await session.data(for: request)
+        let http = try checked(response, type: "application/json")
+        guard data.count <= 4_000_000 else { throw LinkError.invalid }
+        var fresh = try JSONDecoder().decode(Snapshot.self, from: data)
+        fresh.merge(previous)
+        func milliseconds(_ field: String) -> Double? {
+            guard let text = http.value(forHTTPHeaderField: field), let value = Double(text), value.isFinite else { return nil }
+            return value
+        }
+        return TimedRead(value: fresh, workMS: milliseconds("X-Cider-Work-Ms"),
+                         sampleMS: milliseconds("X-Cider-Sample-Ms"),
+                         event: http.value(forHTTPHeaderField: "X-Cider-Clock") == "event")
+    }
+
+    // A new title can arrive before its asynchronous artwork download.
+    // Ask for the changed revision while this transaction owns the tickets.
+    func playerSnapshot(previous: Snapshot?, offset: Int?, event: Int, waitForCover: Bool, retryLyrics: String? = nil) async throws -> TimedRead {
+        var read = try await snapshot(previous: previous, offset: offset, event: event, retryLyrics: retryLyrics)
+        if waitForCover {
+            for ms in [120, 240, 480, 720] {
+                let item = read.value
+                guard item.state != .stopped,
+                      item.context == nil || (item.currentCover != nil && item.assets?.artwork == nil) else { break }
+                try await Task.sleep(for: .milliseconds(ms))
+                read = try await snapshot(previous: item, offset: offset, event: event)
+            }
+        }
+        return read
+    }
+
+    func thumbnails(_ ids: [String]) async throws -> [String:Data] {
+        guard !ids.isEmpty, ids.count <= 12, ids.allSatisfy({
+            $0.utf8.count == 48 && $0.allSatisfy(\.isHexDigit)
+        }) else { throw LinkError.invalid }
+        var request = authenticated("covers")
+        request.setValue(ids.joined(separator: ","), forHTTPHeaderField: "X-Cover-IDs")
+        let result: [String:String] = try await read(request)
+        return result.filter { ids.contains($0.key) }.compactMapValues { Assets.decodeImage($0) }
+    }
+
+    // Limited to this paired connection. Coalesce warm-up and visible requests.
+    private var pages: [LibraryQuery: (time: TimeInterval, page: LibraryPage)] = [:]
+    private var pendingPages: [LibraryQuery: (id: UUID, task: Task<LibraryPage, Error>)] = [:]
+    let libraryImages: NSCache<NSString, UIImage> = {
+        let images = NSCache<NSString, UIImage>()
+        images.countLimit = 160
+        return images
+    }()
+
+    func library(_ query: LibraryQuery, refresh: Bool = false) async throws -> LibraryPage {
+        if !refresh {
+            if let hit = pages[query], ProcessInfo.processInfo.systemUptime - hit.time < 45 { return hit.page }
+            if let job = pendingPages[query] { return try await job.task.value }
+        }
+        var request = query
+        request.refresh = refresh
+        let id = UUID()
+        let task = Task { try await fetchLibrary(request) }
+        pendingPages[query] = (id, task)
+        defer { if pendingPages[query]?.id == id { pendingPages[query] = nil } }
+        let page = try await task.value
+        if pendingPages[query]?.id == id && page.accepts(query) {
+            if pages.count >= 36, let oldest = pages.min(by: { $0.value.time < $1.value.time }) {
+                pages.removeValue(forKey: oldest.key)
+            }
+            pages[query] = (ProcessInfo.processInfo.systemUptime, page)
+        }
+        return page
+    }
+
+    private func fetchLibrary(_ query: LibraryQuery) async throws -> LibraryPage {
+        guard saved != nil else { throw LinkError.invalid }
+        let body = try JSONEncoder().encode(query)
+        guard body.count <= 960 else { throw LinkError.invalid }
+        return try await read(authenticated("library", body: body))
+    }
+
+    func sound() async throws -> SoundState {
+        try await read(authenticated("sound"))
+    }
+
+    func setSound(_ change: SoundState.Change) async throws -> Reply {
+        let body = try JSONEncoder().encode(change)
+        guard body.count <= 192 else { throw LinkError.invalid }
+        return try await read(authenticated("sound", body: body))
+    }
+
+    func send(_ command: Command) async throws -> Reply {
+        let body = try JSONEncoder().encode(command)
+        guard body.count <= 192 else { throw LinkError.invalid }
+        return try await read(authenticated("command", body: body))
+    }
+
+    func watch(level: (UInt8) -> Void, sync: (ClockPoint) -> Void, receive: (EventHint) -> Void) async throws {
+        var request = authenticated("events")
+        request.setValue("1", forHTTPHeaderField: "X-Cider-Clock")
+        request.setValue("1", forHTTPHeaderField: "X-Cider-Meter")
+        request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+        let (stream, response) = try await session.bytes(for: request)
+        _ = try checked(response, type: "text/event-stream")
+        for try await line in stream.lines {
+            try Task.checkCancellation()
+            if let sample = MusicEnvelope.parse(line) { level(sample) }
+            else if let point = ClockPoint.parse(line) { sync(point) }
+            else if let hint = EventHint.parse(line) { receive(hint) }
+        }
+    }
+}

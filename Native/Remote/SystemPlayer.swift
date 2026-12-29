@@ -1,0 +1,362 @@
+import AVFoundation
+import MediaPlayer
+import SwiftUI
+
+// Session-scoped by design. Reopening the app must never unconditionally
+// interrupt the Music session that someone might be about to hand off.
+@MainActor @Observable
+final class SystemPlayer {
+    private(set) var enabled = false
+    private(set) var status = "Off"
+    private(set) var commands = 0
+    private var targets: [(MPRemoteCommand, Any, Bool)] = []
+    private var interruption: NSObjectProtocol?
+    private var reset: NSObjectProtocol?
+    private var previousCategory: AVAudioSession.Category?
+    private var previousMode: AVAudioSession.Mode = .default
+    private var previousOptions: AVAudioSession.CategoryOptions = []
+    private var artwork: MPMediaItemArtwork?
+    private var image: UIImage?
+    private var motionTask: Task<Void, Never>?
+    private var source: URL?
+    private var clip: LockArtwork?
+    private(set) var motionStatus = "Still"
+    private var cue: AVAudioPlayer?
+    private(set) var keeping = false
+    #if PRIVATE_PLAYER
+    let phoneVolume = PhoneVolume()
+    private var silentPlayer: AVAudioPlayer?
+    private(set) var automatic = LockScreenStartup.automatic(in: .standard)
+    private var retryAfter: TimeInterval = 0
+
+    private var yieldedToMusic = false
+
+    func setAutomatic(_ value: Bool, remote: Remote) {
+        yieldedToMusic = false
+        automatic = value
+        UserDefaults.standard.set(value, forKey: LockScreenStartup.key)
+        retryAfter = 0
+        if value { startIfReady(remote) }
+        else {
+            stop()
+            status = "Off"
+        }
+    }
+
+    func startIfReady(_ remote: Remote) {
+        if remote.state?.state == .playing { yieldedToMusic = false }
+        guard !yieldedToMusic, automatic, !enabled, ProcessInfo.processInfo.systemUptime >= retryAfter else { return }
+        let audio = AVAudioSession.sharedInstance()
+        let decision = LockScreenStartup.decide(
+            automatic: automatic, foreground: UIApplication.shared.applicationState == .active,
+            paired: remote.pairedLink != nil, busy: remote.writing != nil || remote.changingTrack,
+            otherAudio: audio.isOtherAudioPlaying || audio.secondaryAudioShouldBeSilencedHint,
+            song: remote.state
+        )
+        switch decision {
+        case .wait: return
+        case .otherAudio:
+            status = "Waiting for phone audio"
+        case .start:
+            start(remote)
+            if enabled { keepActive(remote) }
+            if !keeping { retryAfter = ProcessInfo.processInfo.systemUptime + 15 }
+        }
+    }
+    #endif
+    private(set) var session = UUID()
+
+    func start(_ remote: Remote) {
+        guard !enabled, remote.pairedLink != nil, let item = remote.state,
+              item.context != nil, item.state != .stopped else { return }
+        let audio = AVAudioSession.sharedInstance()
+        previousCategory = audio.category
+        previousMode = audio.mode
+        previousOptions = audio.categoryOptions
+        do {
+            try audio.setCategory(.playback, mode: .default, options: [])
+            try audio.setActive(true)
+        } catch {
+            restoreCategory(audio)
+            status = "Media session unavailable"
+            return
+        }
+        enabled = true
+        commands = 0
+        session = UUID()
+        let id = session
+        let center = MPRemoteCommandCenter.shared()
+        @MainActor func register(_ command: MPRemoteCommand, _ control: SystemTransport?) {
+            let wasEnabled = command.isEnabled
+            let token = command.addTarget(handler: Self.handler(control) { [weak self, weak remote] event in
+                guard let self, self.enabled, self.session == id, let remote else { return }
+                self.commands += 1
+                remote.receiveSystemCommand(event)
+            })
+            targets.append((command, token, wasEnabled))
+        }
+        register(center.playCommand, .play)
+        register(center.pauseCommand, .pause)
+        register(center.togglePlayPauseCommand, .toggle)
+        register(center.nextTrackCommand, .next)
+        register(center.previousTrackCommand, .previous)
+        register(center.changePlaybackPositionCommand, nil)
+        interruption = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification, object: audio, queue: .main
+        ) { [weak self] note in
+            guard let type = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  type == AVAudioSession.InterruptionType.began.rawValue else { return }
+            Task { @MainActor in
+                if self?.session == id { self?.stop("Interrupted", release: false) }
+            }
+        }
+        reset = NotificationCenter.default.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                if self?.session == id { self?.stop("Media services restarted", release: false) }
+            }
+        }
+        status = "Sent to iOS"
+        publish(item, position: remote.position, cover: remote.artwork)
+    }
+
+    // MediaPlayer may call the handler off the main thread. Extract only
+    // the transport value here. No networking blocks the system callback.
+    private nonisolated static func handler(_ kind: SystemTransport?,
+        deliver: @escaping @MainActor @Sendable (SystemTransport) -> Void
+    ) -> @Sendable (MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
+        { event in
+            let control: SystemTransport
+            if let kind { control = kind }
+            else if let scrub = event as? MPChangePlaybackPositionCommandEvent,
+                    scrub.positionTime.isFinite, scrub.positionTime >= 0 {
+                control = .seek(scrub.positionTime)
+            } else { return .commandFailed }
+            Task { @MainActor in deliver(control) }
+            return .success
+        }
+    }
+
+    func publish(_ item: Snapshot, position: Double?, cover: UIImage?) {
+        guard enabled else { return }
+        guard item.state != .stopped else { stop("Playback stopped"); return }
+        guard let context = item.context else { return }
+        let center = MPRemoteCommandCenter.shared()
+        let canPlay = item.tickets["play"] != nil
+        let canPause = item.tickets["pause"] != nil
+        center.playCommand.isEnabled = canPlay
+        center.pauseCommand.isEnabled = canPause
+        center.togglePlayPauseCommand.isEnabled = canPlay || canPause
+        center.previousTrackCommand.isEnabled = item.tickets["previous"] != nil
+        center.nextTrackCommand.isEnabled = item.tickets["next"] != nil
+        center.changePlaybackPositionCommand.isEnabled = item.tickets["seek"] != nil && item.duration != nil
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: item.title.isEmpty ? "Cider on PC" : item.title,
+            MPNowPlayingInfoPropertyExternalContentIdentifier: context,
+            MPMediaItemPropertyArtist: item.artist,
+            MPMediaItemPropertyAlbumTitle: item.album,
+            MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
+            MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
+            MPNowPlayingInfoPropertyPlaybackRate: item.state == .playing ? (item.rate ?? 1) : 0.0
+        ]
+        if let duration = item.duration { info[MPMediaItemPropertyPlaybackDuration] = duration }
+        if let position { info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = position }
+        if image !== cover {
+            image = cover
+            artwork = cover.map { original in
+                MPMediaItemArtwork(boundsSize: original.size) { _ in original }
+            }
+        }
+        if let artwork { info[MPMediaItemPropertyArtwork] = artwork }
+        let animated = UserDefaults.standard.object(forKey: "motionCovers") as? Bool ?? true
+        let url = animated && !UIAccessibility.isReduceMotionEnabled ? item.animatedCover : nil
+        let centerInfo = MPNowPlayingInfoCenter.default()
+        if source == url, let clip { info[clip.key] = clip.value }
+        centerInfo.nowPlayingInfo = info
+        if source != url { updateAnimation(url) }
+    }
+
+    private func updateAnimation(_ url: URL?) {
+        motionTask?.cancel()
+        motionTask = nil
+        source = url
+        clip = nil
+        motionStatus = "Still"
+        guard let url, enabled else { return }
+        let keys = MPNowPlayingInfoCenter.supportedAnimatedArtworkKeys
+        let tall = keys.contains(MPNowPlayingInfoProperty3x4AnimatedArtwork)
+        let square = keys.contains(MPNowPlayingInfoProperty1x1AnimatedArtwork)
+        guard tall || square else { motionStatus = "Unavailable on iOS"; return }
+        motionStatus = "Preparing video"
+        let id = session
+        motionTask = Task { [weak self] in
+            do {
+                let asset = try await LockArtwork.load(url, tall: tall, square: square)
+                guard !Task.isCancelled, let self, self.session == id, self.source == url,
+                      var info = MPNowPlayingInfoCenter.default().nowPlayingInfo else { return }
+                self.clip = asset
+                info[asset.key] = asset.value
+                MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+                self.motionStatus = "Video sent to iOS"
+            } catch {
+                guard !Task.isCancelled, let self, self.session == id, self.source == url else { return }
+                switch error {
+                case LockArtwork.Failure.playlist: self.motionStatus = "No compatible video"
+                case LockArtwork.Failure.unsupported: self.motionStatus = "Unsupported shape"
+                case LockArtwork.Failure.format: self.motionStatus = "Incompatible file"
+                default: self.motionStatus = "Video unavailable"
+                }
+            }
+        }
+    }
+
+    func result(_ text: String) {
+        if enabled { status = text }
+    }
+
+    func yieldToMusic() {
+        #if PRIVATE_PLAYER
+        yieldedToMusic = true
+        #endif
+        stop("Handed off to Apple Music", notifyOthers: false)
+    }
+
+    func stop(_ message: String = "Off", release: Bool = true, notifyOthers: Bool = true) {
+        guard enabled else { return }
+        session = UUID()
+        enabled = false
+        for (command, token, wasEnabled) in targets {
+            command.removeTarget(token)
+            command.isEnabled = wasEnabled
+        }
+        targets.removeAll()
+        if let interruption { NotificationCenter.default.removeObserver(interruption) }
+        if let reset { NotificationCenter.default.removeObserver(reset) }
+        interruption = nil
+        reset = nil
+        keeping = false
+        #if PRIVATE_PLAYER
+        phoneVolume.detach()
+        silentPlayer?.stop()
+        silentPlayer = nil
+        #endif
+        cue?.stop()
+        cue = nil
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        updateAnimation(nil)
+        image = nil
+        artwork = nil
+        let audio = AVAudioSession.sharedInstance()
+        if release { try? audio.setActive(false, options: notifyOthers ? .notifyOthersOnDeactivation : []) }
+        restoreCategory(audio)
+        status = message
+    }
+
+    private func restoreCategory(_ audio: AVAudioSession) {
+        if let previousCategory {
+            try? audio.setCategory(previousCategory, mode: previousMode, options: previousOptions)
+        }
+        previousCategory = nil
+    }
+
+    #if PRIVATE_PLAYER
+    // Only compiled for the private device test. Zero-valued PCM samples,
+    // independent of the PC stream. Only a foreground check can restart it.
+    func keepActive(_ remote: Remote) {
+        guard enabled, !keeping, remote.pairedLink != nil, let state = remote.state else { return }
+        do {
+            let audio = AVAudioSession.sharedInstance()
+            try audio.setActive(true)
+            let player = try AVAudioPlayer(data: PrivatePlayerAudio.silence())
+            player.numberOfLoops = -1
+            guard player.prepareToPlay(), player.play() else { stop("Couldn’t start audio"); return }
+            silentPlayer = player
+            keeping = true
+            phoneVolume.attach(remote)
+            status = "Listening for controls"
+            publish(state, position: remote.position, cover: remote.artwork)
+        } catch { stop("Audio session unavailable") }
+    }
+
+    var loopRunning: Bool { silentPlayer?.isPlaying == true }
+    #endif
+
+    // Explicit one-shot diagnostic.
+    func playTestSound() {
+        guard enabled else { return }
+        do {
+            try AVAudioSession.sharedInstance().setActive(true)
+            let rate = 22050
+            let count = rate / 5
+            var wav = Data("RIFF".utf8)
+            func append<T: FixedWidthInteger>(_ number: T) {
+                withUnsafeBytes(of: number.littleEndian) { wav.append(contentsOf: $0) }
+            }
+            append(UInt32(36 + count * 2))
+            wav.append(Data("WAVEfmt ".utf8))
+            append(UInt32(16)); append(UInt16(1)); append(UInt16(1))
+            append(UInt32(rate)); append(UInt32(rate * 2))
+            append(UInt16(2)); append(UInt16(16))
+            wav.append(Data("data".utf8))
+            append(UInt32(count * 2))
+            for i in 0..<count {
+                let t = Double(i) / Double(rate)
+                let envelope = min(t * 300, 1) * exp(-32 * t)
+                append(Int16(3200 * envelope * sin(2 * .pi * (710 - 900 * t) * t)))
+            }
+            cue = try AVAudioPlayer(data: wav)
+            status = cue?.play() == true ? "Test sound sent" : "Sound unavailable"
+        } catch { status = "Sound unavailable" }
+    }
+}
+
+struct LockScreenSettings: View {
+    let remote: Remote
+    var body: some View {
+        let player = remote.systemPlayer
+        Section {
+            #if PRIVATE_PLAYER
+            Toggle(isOn: Binding(get: { player.automatic }, set: { value in
+                player.setAutomatic(value, remote: remote)
+            })) {
+                Label("Lock Screen controls", systemImage: "lock.fill")
+            }
+            .tint(.pink)
+            #else
+            Toggle(isOn: Binding(get: { player.enabled }, set: { value in
+                if value { player.start(remote) } else { player.stop() }
+            })) {
+                Label("Lock Screen controls", systemImage: "lock.fill")
+            }
+            .tint(.pink)
+            .disabled(!player.enabled && (remote.pairedLink == nil || remote.state?.context == nil ||
+                                         remote.state?.state == .stopped || remote.writing != nil))
+            #endif
+            if player.enabled || player.status != "Off" {
+                LabeledContent("Now Playing", value: player.status)
+            }
+            if player.enabled {
+                #if PRIVATE_PLAYER
+                if player.keeping {
+                    TimelineView(.periodic(from: .now, by: 1)) { _ in
+                        LabeledContent("Local audio", value: player.loopRunning ? "Running silently" : "Stopped")
+                    }
+                }
+                #endif
+                LabeledContent("Lock Screen artwork", value: player.motionStatus)
+                LabeledContent("Commands received", value: String(player.commands))
+                if !player.keeping {
+                    Button("Play a short test sound on this device") { player.playTestSound() }
+                        .font(.footnote)
+                }
+            }
+        } footer: {
+            #if PRIVATE_PLAYER
+            Text("Starts automatically when Swift Cider connects to a song on your PC. Waits for other phone audio to stop. Uses silent audio and battery to keep controls and artwork available while locked.")
+            #else
+            Text("For this session only. iOS may show the song and artwork while locked and pause other audio. Music stays on your PC. Controls may go idle while locked.")
+            #endif
+        }
+    }
+}

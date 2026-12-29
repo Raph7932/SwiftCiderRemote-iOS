@@ -1,0 +1,145 @@
+import AVFoundation
+import SwiftUI
+
+// Official editorial artwork only. A still stays underneath while preparing,
+// during network failures and for albums that have no motion asset.
+struct MotionCover: UIViewRepresentable {
+    let url: URL
+    let playing: Bool
+    let onDisplay: (Bool) -> Void
+    var square = false
+
+    func makeUIView(context: Context) -> CoverLayer {
+        let view = CoverLayer()
+        view.setPlaying(playing)
+        view.prepare(url, square: square, onDisplay: onDisplay)
+        return view
+    }
+
+    func updateUIView(_ view: CoverLayer, context: Context) {
+        view.setPlaying(playing)
+    }
+
+    static func dismantleUIView(_ view: CoverLayer, coordinator: ()) {
+        view.stop()
+    }
+
+    final class CoverLayer: UIView {
+        override class var layerClass: AnyClass { AVPlayerLayer.self }
+        private var surface: AVPlayerLayer { layer as! AVPlayerLayer }
+        private var loading: Task<Void, Never>?
+        private var end: NSObjectProtocol?
+        private var ready: NSKeyValueObservation?
+
+        private var playing = false
+
+        func setPlaying(_ next: Bool) {
+            guard playing != next else { return }
+            playing = next
+            if next { surface.player?.play() } else { surface.player?.pause() }
+        }
+
+        func prepare(_ url: URL, square: Bool, onDisplay: @escaping (Bool) -> Void) {
+            isUserInteractionEnabled = false
+            isOpaque = false
+            alpha = 0
+            surface.videoGravity = square ? .resizeAspect : .resizeAspectFill
+            loading = Task { [weak self] in
+                let asset = AVURLAsset(url: url)
+                do {
+                    guard try await asset.load(.isPlayable),
+                          try await asset.loadTracks(withMediaType: .audio).isEmpty,
+                          !Task.isCancelled, let self else { return }
+                    let item = AVPlayerItem(asset: asset)
+                    item.preferredPeakBitRate = 3_000_000
+                    item.preferredMaximumResolution = CGSize(width: 1280, height: 1920)
+                    let player = AVPlayer(playerItem: item)
+                    player.isMuted = true
+                    player.allowsExternalPlayback = false
+                    player.preventsDisplaySleepDuringVideoPlayback = false
+                    player.audiovisualBackgroundPlaybackPolicy = .pauses
+                    player.actionAtItemEnd = .none
+                    self.ready = self.surface.observe(\.isReadyForDisplay, options: [.new]) { [weak self] _, _ in
+                        Task { @MainActor in
+                            guard let self, self.surface.player != nil else { return }
+                            onDisplay(self.surface.isReadyForDisplay)
+                            UIView.animate(withDuration: 0.45) {
+                                self.alpha = self.surface.isReadyForDisplay ? 1 : 0
+                            }
+                        }
+                    }
+                    self.end = NotificationCenter.default.addObserver(
+                        forName: AVPlayerItem.didPlayToEndTimeNotification, object: item, queue: .main
+                    ) { [weak player, weak self] _ in
+                        Task { @MainActor in
+                            guard let player, player.currentItem != nil else { return }
+                            await player.seek(to: .zero)
+                            if self?.playing == true, player.currentItem != nil { player.play() }
+                        }
+                    }
+                    self.surface.player = player
+                    if self.playing { player.play() } else { await player.seek(to: .zero) }
+                } catch { return }
+            }
+        }
+
+        func stop() {
+            playing = false
+            loading?.cancel()
+            ready?.invalidate()
+            if let end { NotificationCenter.default.removeObserver(end) }
+            surface.player?.pause()
+            surface.player?.replaceCurrentItem(with: nil)
+            surface.player = nil
+            alpha = 0
+        }
+    }
+}
+
+// Keep the focal area of Apple's portrait cut above the title. Let the
+// reactive mesh show through the darker end behind the controls.
+private struct BackdropFade: View {
+    let wide: Bool
+    let dimming: Bool
+
+    var body: some View {
+        let fade = Gradient(stops: [
+            .init(color: .black, location: 0),
+            .init(color: .black, location: wide ? 0.58 : 0.60),
+            .init(color: .black.opacity(0.8), location: 0.74),
+            .init(color: .clear, location: 1)
+        ])
+        let contrast = Gradient(stops: [
+            .init(color: .black.opacity(0.32), location: 0),
+            .init(color: .clear, location: 0.2),
+            .init(color: .clear, location: 0.51),
+            .init(color: .black.opacity(0.62), location: 0.82),
+            .init(color: .black.opacity(0.76), location: 1)
+        ])
+        LinearGradient(gradient: dimming ? contrast : fade, startPoint: wide ? .leading : .top,
+                       endPoint: wide ? .trailing : .bottom)
+    }
+}
+
+struct MotionBackdrop: View {
+    let url: URL
+    let playing: Bool
+    let onDisplay: (Bool) -> Void
+    @Environment(\.dynamicTypeSize) private var type
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    var body: some View {
+        GeometryReader { proxy in
+            let w = proxy.size.width, h = proxy.size.height
+            let wide = w > h && w >= 660 && !type.isAccessibilitySize
+            let bounds = CoverBounds(width: w, height: h, wide: wide)
+            MotionCover(url: url, playing: playing, onDisplay: onDisplay)
+                .frame(width: bounds.width, height: bounds.height)
+                .clipped()
+                .overlay { BackdropFade(wide: wide, dimming: true) }
+                .overlay { if contrast == .increased { Color.black.opacity(0.25) } }
+                .mask { BackdropFade(wide: wide, dimming: false) }
+        }
+        .ignoresSafeArea().allowsHitTesting(false).accessibilityHidden(true)
+    }
+}
