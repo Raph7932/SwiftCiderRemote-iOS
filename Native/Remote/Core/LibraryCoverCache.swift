@@ -2,12 +2,18 @@ import Foundation
 import CryptoKit
 
 extension LibraryItem {
-    // Library handles and in-memory image keys can rotate when the PC
-    // restarts. Use the saved playlist's revision when Cider supplies one.
-    var playlistImageID: String? {
-        guard kind == .playlists, cover != nil else { return nil }
+    var storesCover: Bool {
+        guard cover != nil else { return false }
+        return kind == .playlists || kind == .albums ||
+            (kind == .songs && section == HomeShelf.tracks.rawValue)
+    }
+
+    // Keep the existing saved-playlist identity across the upgrade.
+    // Other renditions share artwork by image key, never by song title.
+    var diskImageID: String? {
+        guard storesCover else { return nil }
         let identity: String
-        if let playlistKey, !playlistKey.isEmpty, let modified, modified.isFinite {
+        if kind == .playlists, let playlistKey, !playlistKey.isEmpty, let modified, modified.isFinite {
             identity = "saved:\(playlistKey):\(modified.bitPattern):\(count ?? -1):\(tint ?? "")"
         } else if let imageKey {
             identity = "art:\(imageKey)"
@@ -18,10 +24,11 @@ extension LibraryItem {
     }
 }
 
-// Only compressed, successfully decoded playlist thumbnails enter this
+// Only compressed, successfully decoded library thumbnails enter this
 // purgeable folder. All filesystem work is isolated from the UI actor.
-actor PlaylistCoverCache {
-    static let shared = PlaylistCoverCache(root: URL.cachesDirectory.appendingPathComponent("PlaylistCovers-v1"))
+actor LibraryCoverCache {
+    // Retain the directory used in build 45.
+    static let shared = LibraryCoverCache(root: URL.cachesDirectory.appendingPathComponent("PlaylistCovers-v1"))
     private let root: URL
     private let limit: Int
     private let files = FileManager.default
@@ -47,7 +54,7 @@ actor PlaylistCoverCache {
         var found = [String:Data]()
         for row in rows {
             guard !Task.isCancelled else { break }
-            guard let id = row.playlistImageID, found[row.coverCacheKey] == nil else { continue }
+            guard found[row.coverCacheKey] == nil, let id = row.diskImageID else { continue }
             let path = folder(scope).appendingPathComponent(id)
             guard let info = try? path.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
                   let date = info.contentModificationDate, let size = info.fileSize else { continue }
@@ -62,7 +69,7 @@ actor PlaylistCoverCache {
 
     func store(_ data: Data, for rows: [LibraryItem], scope: UUID) {
         guard !Task.isCancelled, !data.isEmpty, data.count <= min(maxImage, limit) else { return }
-        let ids = Set(rows.compactMap(\.playlistImageID))
+        let ids = Set(rows.compactMap(\.diskImageID))
         guard !ids.isEmpty else { return }
         let dir = folder(scope)
         do {
@@ -93,8 +100,10 @@ actor PlaylistCoverCache {
             entries.append((url, size, info.contentModificationDate ?? .distantPast))
         }
         guard total > limit else { return total }
+        // Leave room for another screen of covers before scanning again.
+        let target = limit - limit / 8
         for entry in entries.sorted(by: { $0.date < $1.date }) {
-            if total <= limit { break }
+            if total <= target || total == entry.bytes && total <= limit { break }
             try files.removeItem(at: entry.url)
             total -= entry.bytes
         }

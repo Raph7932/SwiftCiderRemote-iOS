@@ -461,11 +461,14 @@ struct MusicPlayer: View {
 
 // Keep the original type size on long tracks. Only overflow labels
 // move, and the repeated copy stays out of the accessibility tree.
-private struct PlayerLabel: View {
+struct PlayerLabel: View {
     let value: String
     let animate: Bool
     @State private var length: CGFloat = 0
     @Environment(\.layoutDirection) private var direction
+    @Environment(\.accessibilityReduceMotion) private var reduce
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
+    @Environment(\.scenePhase) private var phase
 
     var body: some View {
         let label = Text(verbatim: value)
@@ -473,12 +476,12 @@ private struct PlayerLabel: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .overlay {
                 GeometryReader { proxy in
-                    let long = length > proxy.size.width + 1
+                    let scrolling = length > proxy.size.width + 1 && animate && !reduce && !voiceOver && phase == .active
                     ZStack(alignment: .leading) {
                         label.fixedSize().hidden()
                             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { length = $0 }
-                        if long && animate && direction == .leftToRight {
-                            ScrollingName(text: label, distance: length + 36)
+                        if scrolling {
+                            ScrollingName(text: label, distance: length + 36, rtl: direction == .rightToLeft)
                                 .id(value).transition(.opacity)
                         } else {
                             label.lineLimit(1).frame(width: proxy.size.width, alignment: .leading)
@@ -486,7 +489,7 @@ private struct PlayerLabel: View {
                     }
                     .frame(width: proxy.size.width, height: proxy.size.height, alignment: .leading)
                     .mask {
-                        if long && animate {
+                        if scrolling {
                             LinearGradient(stops: [.init(color: .clear, location: 0),
                                                    .init(color: .black, location: 0.035),
                                                    .init(color: .black, location: 0.94),
@@ -504,11 +507,12 @@ private struct PlayerLabel: View {
 private struct ScrollingName: View {
     let text: Text
     let distance: CGFloat
+    let rtl: Bool
     @State private var moving = false
 
     var body: some View {
         HStack(spacing: 36) { text; text }.lineLimit(1).fixedSize()
-            .offset(x: moving ? -distance : 0)
+            .offset(x: moving ? (rtl ? distance : -distance) : 0)
             .task(id: distance) {
                 moving = false
                 do { try await Task.sleep(for: .seconds(1.6)) } catch { return }

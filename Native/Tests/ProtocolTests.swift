@@ -11,14 +11,14 @@ final class ProtocolTests: XCTestCase {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }
         let scope = UUID()
-        let first = PlaylistCoverCache(root: dir)
+        let first = LibraryCoverCache(root: dir)
         let original = CiderProtocol.LibraryItem(id: "row1", kind: .playlists, title: "Mix", artist: "", album: "",
             count: 2, cover: "row1", available: true, imageKey: "art1", playlistKey: "stable", modified: 123)
         var reopened = CiderProtocol.LibraryItem(id: "row2", kind: .playlists, title: "Mix", artist: "", album: "",
             count: 2, cover: "row2", available: true, imageKey: "art2", playlistKey: "stable", modified: 123)
         let data = Data([1,2,3,4])
         await first.store(data, for: [original], scope: scope)
-        let second = PlaylistCoverCache(root: dir)
+        let second = LibraryCoverCache(root: dir)
         let hit = await second.images(for: [reopened], scope: scope)
         XCTAssertEqual(hit, ["art2": data])
         let unrelated = await second.images(for: [reopened], scope: UUID())
@@ -31,20 +31,49 @@ final class ProtocolTests: XCTestCase {
         XCTAssertTrue(forgotten.isEmpty)
     }
 
-    func testPlaylistCacheIsBoundedAndExpiresAndIgnoresSongArt() async throws {
+    func testAlbumsAndEveryHomeShelfReuseDiskImagesAcrossLaunches() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }
         let scope = UUID()
-        let cache = PlaylistCoverCache(root: dir, limit: 6)
+        let writer = LibraryCoverCache(root: dir)
+        func item(_ kind: LibraryCategory, _ section: HomeShelf?, _ key: String) -> CiderProtocol.LibraryItem {
+            let handle = UUID().uuidString
+            return .init(id: handle, kind: kind, title: "Same name", artist: "", album: "", count: nil,
+                         cover: handle, available: true, imageKey: key, section: section?.rawValue)
+        }
+        let album = item(.albums, nil, "album")
+        let bytes = Data([9, 8, 7])
+        await writer.store(bytes, for: [album], scope: scope)
+        var rows = [CiderProtocol.LibraryItem]()
+        for shelf in HomeShelf.allCases {
+            let kind: LibraryCategory = shelf == .tracks ? .songs : (shelf == .made ? .playlists : .albums)
+            let key = kind == .albums ? "album" : shelf.rawValue
+            if kind != .albums { await writer.store(bytes, for: [item(kind, shelf, key)], scope: scope) }
+            rows.append(item(kind, shelf, key))
+        }
+        let reader = LibraryCoverCache(root: dir)
+        let hit = await reader.images(for: rows, scope: scope)
+        XCTAssertEqual(hit.count, 3)
+        for row in rows { XCTAssertEqual(hit[row.coverCacheKey], bytes) }
+        let miss = await reader.images(for: [item(.albums, nil, "replacement"), item(.songs, nil, "tracks")], scope: scope)
+        XCTAssertTrue(miss.isEmpty)
+        XCTAssertNil(item(.artists, nil, "artist").diskImageID)
+    }
+
+    func testLibraryCacheIsBoundedAndExpiresAndIgnoresOrdinarySongRows() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let scope = UUID()
+        let cache = LibraryCoverCache(root: dir, limit: 6)
         func row(_ id: String, _ kind: LibraryCategory) -> CiderProtocol.LibraryItem {
             .init(id: id, kind: kind, title: "", artist: "", album: "", count: nil,
                   cover: id, available: true, imageKey: id)
         }
         let a = row("one", .playlists), b = row("two", .playlists)
-        XCTAssertNil(row("song", .songs).playlistImageID)
-        XCTAssertNil(row("album", .albums).playlistImageID)
+        XCTAssertNil(row("song", .songs).diskImageID)
+        XCTAssertNotNil(row("album", .albums).diskImageID)
         await cache.store(Data(repeating: 1, count: 4), for: [a], scope: scope)
-        let aURL = dir.appendingPathComponent(scope.uuidString).appendingPathComponent(try XCTUnwrap(a.playlistImageID))
+        let aURL = dir.appendingPathComponent(scope.uuidString).appendingPathComponent(try XCTUnwrap(a.diskImageID))
         try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-60)], ofItemAtPath: aURL.path)
         await cache.store(Data(repeating: 2, count: 4), for: [b], scope: scope)
         let retained = await cache.images(for: [a,b], scope: scope)
@@ -828,6 +857,34 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(StreamDetails(flavor: "unknown", route: nil).quality, "Unavailable")
         XCTAssertEqual(StreamDetails.output(["sampleRate": "48000", "channels": "2"]), "48 kHz · 2 ch")
         XCTAssertNil(StreamDetails.output(["sampleRate": "bad", "channels": "0"]))
+    }
+
+    func testLyricIndexMatchesFullScanThroughSeeksOverlapsAndGaps() {
+        var lines = [Lyrics.Line]()
+        for i in 0..<240 {
+            let start = Double(i / 2) + (i.isMultiple(of: 5) ? 0.75 : 0)
+            let end = start + Double(1 + i % 6) * 0.25
+            let word = Lyrics.Word(start: start, end: end, index: 0, until: 1)
+            lines.append(.init(text: "x", start: start, words: i.isMultiple(of: 11) ? nil : [word]))
+        }
+        let lyrics = Lyrics(timed: true, wordLines: 218, spanLines: 0, lines: lines)
+        for tick in stride(from: 976, through: -2, by: -1) {
+            let time = Double(tick) / 8
+            var expected = IndexSet()
+            var started: Int?
+            var finished: Int?
+            var latest = -Double.infinity
+            for (i, line) in lines.enumerated() {
+                guard let start = line.start, start <= time else { continue }
+                started = i
+                guard let end = line.end else { continue }
+                if time < end { expected.insert(i) }
+                else if end > latest { latest = end; finished = i }
+            }
+            if let started, lines[started].end == nil { expected.insert(started) }
+            if expected.isEmpty, let finished { expected.insert(finished) }
+            XCTAssertEqual(lyrics.activeLines(at: time), expected, "at \(time)")
+        }
     }
 
     func testLeadKeepsFocusThroughShorterBackingVocals() {

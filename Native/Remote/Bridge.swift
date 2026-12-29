@@ -16,7 +16,7 @@ enum PCKeychain {
     private static func discardCovers() {
         guard let raw = UserDefaults.standard.string(forKey: scopeKey), let id = UUID(uuidString: raw) else { return }
         UserDefaults.standard.removeObject(forKey: scopeKey)
-        Task { await PlaylistCoverCache.shared.clear(id) }
+        Task { await LibraryCoverCache.shared.clear(id) }
     }
 
     private static var query: [String: Any] {
@@ -212,9 +212,9 @@ final class Bridge {
     }
 
     // Disk hits bypass the network slot, even when an earlier page is still downloading.
-    func cachedPlaylistCovers(_ rows: [LibraryItem]) async -> [String:UIImage] {
-        guard let coverScope, rows.contains(where: { $0.kind == .playlists }) else { return [:] }
-        let bytes = await PlaylistCoverCache.shared.images(for: rows, scope: coverScope)
+    func cachedLibraryCovers(_ rows: [LibraryItem]) async -> [String:UIImage] {
+        guard let coverScope, rows.contains(where: \.storesCover) else { return [:] }
+        let bytes = await LibraryCoverCache.shared.images(for: rows, scope: coverScope)
         guard !bytes.isEmpty, !Task.isCancelled else { return [:] }
         let decoded = await Task.detached(priority: .userInitiated) {
             bytes.compactMapValues { CoverArt.thumbnail($0) }
@@ -222,7 +222,7 @@ final class Bridge {
         var images = [String:UIImage]()
         for row in rows {
             guard let image = decoded[row.coverCacheKey] else { continue }
-            libraryImages.setObject(image, forKey: row.coverCacheKey as NSString)
+            remember(image, for: row.coverCacheKey)
             images[row.id] = image
         }
         return images
@@ -246,12 +246,12 @@ final class Bridge {
             _ = try self.checked(response, type: progressive ? "application/x-ndjson" : "application/json")
             try await Self.decodeCovers(stream, ids: batch.ids, progressive: progressive) { id, image, data in
                 guard let matches = batch.rowsByID[id], let row = matches.first else { return }
-                self.libraryImages.setObject(image, forKey: row.coverCacheKey as NSString)
+                self.remember(image, for: row.coverCacheKey)
                 var updates = [String:UIImage]()
                 for match in matches { updates[match.id] = image }
                 receive(updates)
-                if let scope = self.coverScope, matches.contains(where: { $0.kind == .playlists }) {
-                    await PlaylistCoverCache.shared.store(data, for: matches, scope: scope)
+                if let scope = self.coverScope, matches.contains(where: \.storesCover) {
+                    await LibraryCoverCache.shared.store(data, for: matches, scope: scope)
                 }
             }
         }
@@ -285,8 +285,14 @@ final class Bridge {
     let libraryImages: NSCache<NSString, UIImage> = {
         let images = NSCache<NSString, UIImage>()
         images.countLimit = 160
+        images.totalCostLimit = 32 * 1024 * 1024
         return images
     }()
+
+    private func remember(_ image: UIImage, for key: String) {
+        let cost = image.cgImage.map { $0.bytesPerRow * $0.height } ?? 0
+        libraryImages.setObject(image, forKey: key as NSString, cost: cost)
+    }
 
     func library(_ query: LibraryQuery, refresh: Bool = false) async throws -> LibraryPage {
         if !refresh {

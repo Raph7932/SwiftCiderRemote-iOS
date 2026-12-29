@@ -462,6 +462,63 @@ struct Lyrics: Decodable {
     let timed: Bool
     let wordLines, spanLines: Int
     let lines: [Line]
+    private let changes: [(time: Double, rows: IndexSet)]
+    private enum CodingKeys: CodingKey { case timed, wordLines, spanLines, lines }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(timed: values.decode(Bool.self, forKey: .timed),
+                      wordLines: values.decode(Int.self, forKey: .wordLines),
+                      spanLines: values.decode(Int.self, forKey: .spanLines),
+                      lines: values.decode([Line].self, forKey: .lines))
+    }
+
+    init(timed: Bool, wordLines: Int, spanLines: Int, lines: [Line]) {
+        self.timed = timed
+        self.wordLines = wordLines
+        self.spanLines = spanLines
+        self.lines = lines
+        self.changes = timed ? Self.boundaries(lines) : []
+    }
+
+    // Both the scroll lead and word clock query the active voices. Compute
+    // changes once, including simultaneous starts and out-of-order backing parts.
+    private static func boundaries(_ lines: [Line]) -> [(Double, IndexSet)] {
+        var events = [(time: Double, row: Int, isStart: Bool)]()
+        for (i, line) in lines.enumerated() {
+            guard let start = line.start else { continue }
+            events.append((start, i, true))
+            if let end = line.end { events.append((end, i, false)) }
+        }
+        events.sort { $0.time < $1.time }
+        var result = [(Double, IndexSet)]()
+        var active = IndexSet()
+        var lastStarted = -1
+        var lastFinished: Int?
+        var i = 0
+        while i < events.count {
+            let time = events[i].time
+            var finished: Int?
+            repeat {
+                let event = events[i]
+                if event.isStart {
+                    lastStarted = max(lastStarted, event.row)
+                    if lines[event.row].end != nil { active.insert(event.row) }
+                } else {
+                    active.remove(event.row)
+                    finished = min(finished ?? event.row, event.row)
+                }
+                i += 1
+            } while i < events.count && events[i].time == time
+            lastFinished = finished ?? lastFinished
+            var selected = active
+            if lastStarted >= 0, lines[lastStarted].end == nil { selected.insert(lastStarted) }
+            if selected.isEmpty, let lastFinished { selected.insert(lastFinished) }
+            if result.last?.1 != selected { result.append((time, selected)) }
+        }
+        return result
+    }
+
     var label: String {
         if wordLines > 0 { return "Word timing" }
         if spanLines > 0 { return "Timed spans" }
@@ -471,27 +528,14 @@ struct Lyrics: Decodable {
     // Keep each voice selected through its last word, including pauses
     // between words. The first selected row anchors scrolling.
     func activeLines(at time: Double?) -> IndexSet {
-        guard timed, let time else { return [] }
-        var active = IndexSet()
-        var lastStarted: Int?
-        var lastFinished: Int?
-        var lastEnd = -Double.infinity
-        for (index, line) in lines.enumerated() {
-            guard let start = line.start, start <= time else { continue }
-            lastStarted = index
-            guard let end = line.end else { continue }
-            if time < end {
-                active.insert(index)
-            } else if end > lastEnd {
-                lastEnd = end
-                lastFinished = index
-            }
+        guard let time else { return [] }
+        var low = 0, high = changes.count
+        while low < high {
+            let mid = (low + high) / 2
+            if changes[mid].time <= time { low = mid + 1 }
+            else { high = mid }
         }
-        // Line-only timing lasts until the next line starts. In a gap
-        // after word timing, hold the voice that finished last.
-        if let lastStarted, lines[lastStarted].end == nil { active.insert(lastStarted) }
-        if active.isEmpty, let lastFinished { active.insert(lastFinished) }
-        return active
+        return low == 0 ? [] : changes[low - 1].rows
     }
 
     func current(at time: Double?) -> Int? {

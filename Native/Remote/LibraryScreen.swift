@@ -249,7 +249,8 @@ private struct LibraryResults: View {
     @State private var rows: [LibraryItem] = []
     @State private var total: Int?
     @State private var next: Int? = 0
-    @State private var failure: String?
+    @State private var failure: (message: String, offset: Int)?
+    @State private var retrying = false
     @State private var visibleIDs: [String] = []
     @State private var pictures: [String: UIImage] = [:]
     @State private var revision = UUID()
@@ -266,12 +267,20 @@ private struct LibraryResults: View {
     private var grid: Bool {
         (collection?.kind == .artists && !query.top) || (collection == nil && [.albums, .recent].contains(query.kind))
     }
+    private var columns: [GridItem] {
+        [grid ? GridItem(.adaptive(minimum: 136, maximum: 230), spacing: 16,
+                         alignment: .topLeading) : GridItem(.flexible())]
+    }
+
+    private func canSend(_ action: String) -> Bool {
+        !remote.offline && !remote.changingTrack && remote.writing == nil && remote.state?.tickets[action] != nil
+    }
     private var order: PlaylistSort { PlaylistSort(rawValue: sort) ?? .used }
     private var displayed: [LibraryItem] {
         playlists ? remote.playlistUsage.sorted(rows, by: order) : rows
     }
     private var automaticOffset: Int? {
-        guard visible, !refreshing, !remote.offline, failure == nil, let next else { return nil }
+        guard visible, !refreshing, !retrying, !remote.offline, failure == nil, let next else { return nil }
         if next == 0 || footerVisible { return next }
         if !playlists && rows.suffix(grid ? 6 : 7).contains(where: { visibleIDs.contains($0.id) }) { return next }
         return nil
@@ -300,9 +309,7 @@ private struct LibraryResults: View {
                 } else if featured {
                     shelves
                 } else {
-                    LazyVGrid(columns: [grid ? GridItem(.adaptive(minimum: 136, maximum: 230), spacing: 16,
-                                                        alignment: .topLeading) : GridItem(.flexible())],
-                              spacing: grid ? 19 : 0) {
+                    LazyVGrid(columns: columns, spacing: grid ? 19 : 0) {
                         ForEach(displayed) { row in
                             entry(row).id(row.id)
                         }
@@ -320,14 +327,21 @@ private struct LibraryResults: View {
             if Set(visibleIDs) != Set(ids) { visibleIDs = ids }
         }
         .task(id: visible && !remote.offline) {
-            guard home || discovery, visible, !remote.offline, let lastHomeLoad, !refreshing,
+            guard home || discovery, visible, !remote.offline, let lastHomeLoad, !refreshing, !retrying,
                   ProcessInfo.processInfo.systemUptime - lastHomeLoad > 60 else { return }
             await load(0, version: revision, refresh: true)
         }
         .task(id: automaticOffset) {
             if let automaticOffset { await load(automaticOffset, version: revision) }
         }
+        .task(id: retrying) {
+            guard retrying else { return }
+            defer { retrying = false }
+            guard let failure, !remote.offline else { return }
+            await load(failure.offset, version: revision, refresh: true)
+        }
         .refreshable {
+            guard !retrying, !refreshing else { return }
             refreshing = true
             revision = UUID()
             failure = nil
@@ -553,9 +567,15 @@ private struct LibraryResults: View {
             }
             playButtons(item)
             if item.kind != .artists {
-                HStack(spacing: 18) {
-                    queueButton(item, next: true)
-                    queueButton(item, next: false)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 18) {
+                        queueButton(item, next: true)
+                        queueButton(item, next: false)
+                    }.fixedSize(horizontal: true, vertical: false)
+                    VStack(spacing: 0) {
+                        queueButton(item, next: true)
+                        queueButton(item, next: false)
+                    }
                 }.font(.subheadline.weight(.medium)).buttonStyle(.borderless)
             }
         }.frame(maxWidth: .infinity).padding(.vertical, 8)
@@ -587,7 +607,7 @@ private struct LibraryResults: View {
                 Text(shuffle ? "Shuffle" : "Play")
             }.font(.headline).frame(maxWidth: .infinity)
         }
-        .disabled(remote.state?.tickets[action] == nil || remote.writing != nil || rows.isEmpty)
+        .disabled(!canSend(action) || rows.isEmpty)
         .accessibilityHint("Starts a new Cider queue")
     }
 
@@ -606,16 +626,16 @@ private struct LibraryResults: View {
             }
         } label: {
             Label(next ? "Play Next" : "Add to End", systemImage: next ? "text.line.first.and.arrowtriangle.forward" : "text.append")
-                .frame(minHeight: 36)
-        }.disabled(remote.state?.tickets[action] == nil || remote.writing != nil)
+                .frame(minHeight: 44)
+        }.disabled(!canSend(action))
     }
 
     @ViewBuilder private func actions(_ row: LibraryItem) -> some View {
         Button("Play", systemImage: "play.fill") { start(row) }
-            .disabled(remote.state?.tickets["startSelection"] == nil || remote.writing != nil)
+            .disabled(!canSend("startSelection"))
         if row.kind != .songs {
             Button("Shuffle", systemImage: "shuffle") { start(row, shuffle: true) }
-                .disabled(remote.state?.tickets["shuffleSelection"] == nil || remote.writing != nil)
+                .disabled(!canSend("shuffleSelection"))
         }
         if row.kind != .artists {
             Divider()
@@ -627,8 +647,12 @@ private struct LibraryResults: View {
     @ViewBuilder private var footer: some View {
         if let failure {
             VStack(spacing: 12) {
-                Text(failure).foregroundStyle(.secondary)
-                Button("Try Again") { self.failure = nil; revision = UUID() }.buttonStyle(.glass)
+                Text(failure.message).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                if retrying {
+                    ProgressView().accessibilityLabel("Retrying")
+                } else {
+                    Button("Try Again") { retrying = true }.buttonStyle(.glass)
+                }
             }.padding()
         } else if (home || discovery) && next == 0 && rows.isEmpty {
             VStack(alignment: .leading, spacing: 14) {
@@ -646,7 +670,19 @@ private struct LibraryResults: View {
         } else if home && rows.isEmpty {
             ContentUnavailableView("No recommendations yet", systemImage: "music.note",
                                    description: Text("Pull to refresh or explore Search."))
-        } else if next == 0, collection != nil, rows.isEmpty {
+        } else if next == 0, rows.isEmpty, grid {
+            LazyVGrid(columns: columns, spacing: 19) {
+                ForEach(0..<4, id: \.self) { _ in
+                    VStack(alignment: .leading, spacing: 8) {
+                        RoundedRectangle(cornerRadius: 13).aspectRatio(1, contentMode: .fit)
+                        Capsule().frame(maxWidth: 112).frame(height: 11)
+                        Capsule().frame(maxWidth: 72).frame(height: 9)
+                    }
+                }
+            }
+            .foregroundStyle(.white.opacity(0.09))
+            .accessibilityElement(children: .ignore).accessibilityLabel("Loading artwork")
+        } else if next == 0, rows.isEmpty {
             VStack(spacing: 0) {
                 ForEach(0..<3, id: \.self) { _ in
                     HStack(spacing: 12) {
@@ -659,7 +695,7 @@ private struct LibraryResults: View {
                     }.padding(.vertical, 6)
                 }
             }.foregroundStyle(.white.opacity(0.09)).accessibilityElement(children: .ignore)
-                .accessibilityLabel("Loading tracks")
+                .accessibilityLabel("Loading music")
         } else if next != nil {
             ProgressView().padding()
                 .onScrollVisibilityChange(threshold: 0.01) { footerVisible = $0 }
@@ -674,8 +710,9 @@ private struct LibraryResults: View {
 
     private func loadImages(_ ids: [String]) async {
         guard !ids.isEmpty, let link = remote.pairedLink else { return }
-        if pictures.count > 80 { pictures = pictures.filter { ids.contains($0.key) } }
         let wanted = Set(ids)
+        // Long pages retain only a small working set of decoded images.
+        if pictures.count > max(24, wanted.count * 2) { pictures = pictures.filter { wanted.contains($0.key) } }
         var visibleRows = rows.filter { $0.cover != nil && wanted.contains($0.id) }
         if playlists { visibleRows = remote.playlistUsage.sorted(visibleRows, by: order) }
         if let collection, collection.cover != nil { visibleRows.insert(collection, at: 0) }
@@ -691,7 +728,7 @@ private struct LibraryResults: View {
         // Coalesce visibility callbacks from the same layout pass.
         await Task.yield()
         guard !Task.isCancelled else { return }
-        let local = await link.cachedPlaylistCovers(pending)
+        let local = await link.cachedLibraryCovers(pending)
         guard !Task.isCancelled, remote.pairedLink === link else { return }
         if !local.isEmpty {
             pictures.merge(local) { _, new in new }
@@ -727,14 +764,18 @@ private struct LibraryResults: View {
             let page = try await link.library(request, refresh: refresh)
             guard !Task.isCancelled, version == revision, remote.pairedLink === link else { return }
             guard page.accepts(request), let items = page.items else {
-                failure = "This collection expired. Go back and pull down to refresh."
+                failure = ("This collection expired. Go back and pull down to refresh.", offset)
                 return
             }
             guard refresh || offset == next else { return }
+            failure = nil
+            if offset == 0 {
+                let currentIDs = Set(items.map(\.id))
+                visibleIDs.removeAll { !currentIDs.contains($0) }
+                pictures = pictures.filter { $0.key == collection?.id || currentIDs.contains($0.key) }
+            }
             if home || discovery {
                 lastHomeLoad = ProcessInfo.processInfo.systemUptime
-                failure = nil
-                visibleIDs.removeAll()
             }
             if query.kind == .all {
                 rows = LibraryItem.mixed(items, matching: query.term)
@@ -748,7 +789,7 @@ private struct LibraryResults: View {
             next = page.next
         } catch {
             guard !Task.isCancelled, version == revision else { return }
-            failure = "Couldn’t load music. Check Cider and its Library permission on the PC."
+            failure = ("Couldn’t load music. Check Cider and its Library permission on the PC.", offset)
         }
     }
 
@@ -763,7 +804,7 @@ private struct LibraryResults: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityHint("Play now in a new Cider queue")
-                .disabled(remote.state?.tickets["startSelection"] == nil || remote.writing != nil)
+                .disabled(!canSend("startSelection"))
                 if remote.selecting == row.id {
                     ProgressView().controlSize(.small).frame(width: 44)
                 } else {

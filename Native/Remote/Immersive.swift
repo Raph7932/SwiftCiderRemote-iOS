@@ -255,10 +255,12 @@ struct Immersive: View {
                                         page: page, connection: { info = true }, sound: { showSound = true })
                 .background {
                     ArtworkMesh(cover: remote.cover, meter: remote.meter, playing: playing,
-                                visible: page == pane && !playerOpen && !info && !showSound && !showHandoff && !collectionOpen,
+                                visible: phase == .active && page == pane && !playerOpen && !info && !showSound && !showHandoff && !collectionOpen,
                                 shade: 0.34)
                 }
-                .disabled(remote.offline || remote.changingTrack)
+                // Keep navigation responsive through Smooth Skip. Library
+                // actions check the playback state and ticket individually.
+                .disabled(remote.offline)
                 .opacity(remote.offline ? 0.58 : 1)
                 .overlay(alignment: .top) { noticeBanner }
             if #available(iOS 26.1, *) {
