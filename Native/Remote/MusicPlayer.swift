@@ -10,6 +10,8 @@ struct MusicPlayer: View {
     let close: () -> Void
     let connection: () -> Void
     let sound: () -> Void
+    @AppStorage("padLandscapeStyle") private var landscapeStyle = PadStyle.solarium
+    @AppStorage("padPortraitStyle") private var portraitStyle = PadStyle.sonoma
     @State private var selection: PlayerPanel?
     @State private var readyFilm: URL?
     @State private var timing = false
@@ -50,7 +52,14 @@ struct MusicPlayer: View {
             let shrink = min(1, pull / max(height, 1))
             ZStack(alignment: .topLeading) {
                 Color.black.opacity(expanded ? 0.40 * (1 - shrink) : 0)
-                content(proxy)
+                Group {
+                    if UIDevice.current.userInterfaceIdiom == .pad,
+                       proxy.size.width >= 740, proxy.size.height >= 560 {
+                        tablet(proxy.size)
+                    } else {
+                        content(proxy)
+                    }
+                }
                     .padding(edge)
                     .frame(width: width, height: height)
                     .background(Color(white: 0.075))
@@ -128,6 +137,140 @@ struct MusicPlayer: View {
     private func wakeControls() {
         activity &+= 1
         if reading { withAnimation(reduce ? nil : .spring(duration: 0.28, bounce: 0.16)) { reading = false } }
+    }
+
+    private func tablet(_ size: CGSize) -> some View {
+        let landscape = size.width > size.height
+        let style = landscape ? landscapeStyle : portraitStyle
+        let panel = selection ?? (style == .one && hasLyrics ? .lyrics : .artwork)
+        let open = panel != .artwork
+        let classic = style == .classic
+        let full = style == .solarium && !opaque
+        let inset = min(58, size.width * 0.043)
+        let column = (size.width - 3 * inset) / 2
+        let room = size.height - (classic ? 236 : 100)
+        let side = min(column, room) * (style == .spectrum ? 0.79 : 1)
+        return ZStack {
+            backdrop(dark: open, wide: true, fullBleed: false)
+                .ignoresSafeArea()
+            if (full || (style == .sonoma && !opaque)) && remote.artwork != nil {
+                tabletArt(side: full ? max(size.width, size.height) : size.height, radius: 0)
+                    .frame(width: size.width, height: size.height, alignment: .leading).clipped()
+                    .mask(LinearGradient(colors: [.white, .white.opacity(full ? 0.7 : 0.45), .clear],
+                                         startPoint: .leading, endPoint: .trailing))
+                    .overlay(.black.opacity(open ? 0.43 : 0.22))
+                    .allowsHitTesting(false)
+            }
+            if style == .spectrum || style == .minimal {
+                PadLevels(meter: remote.meter, running: playing && active && !reduce,
+                          wave: style == .minimal)
+            }
+            VStack(spacing: 12) {
+                HStack {
+                    Button(action: dismiss) {
+                        Image(systemName: "chevron.down").frame(width: 44, height: 44)
+                    }.accessibilityLabel("Minimise Now Playing")
+                    Spacer()
+                    if remote.offline {
+                        Button("Reconnect to Cider") { remote.reload() }
+                    }
+                    Spacer()
+                    Menu {
+                        PadStylePicker(selection: landscape ? $landscapeStyle : $portraitStyle)
+                    } label: {
+                        Label(style.rawValue, systemImage: "rectangle.on.rectangle")
+                            .font(.headline).frame(minHeight: 44)
+                    }.accessibilityLabel("Immersive style, " + style.rawValue)
+                }
+                .buttonStyle(.plain).simultaneousGesture(dismissDrag)
+                HStack(spacing: inset) {
+                    VStack(spacing: 14) {
+                        let stacked = open && !classic
+                        let edge = stacked ? min(column, max(110, room - 284)) : side
+                        if remote.artwork == nil || (!full && (style != .sonoma || opaque)) {
+                            tabletArt(side: edge, radius: style == .minimal ? 6 : 20)
+                                .shadow(color: .black.opacity(0.35), radius: 24, y: 14)
+                                .simultaneousGesture(dismissDrag)
+                        } else {
+                            Color.clear.frame(height: edge).contentShape(Rectangle()).gesture(dismissDrag)
+                        }
+                        if stacked { tabletCard(style, width: column) }
+                    }.frame(width: column)
+                    if open {
+                        panelBody(panel, wide: true)
+                            .padding(.horizontal, 14)
+                            .frame(width: column, height: room)
+                    } else if classic {
+                        title(compact: false).frame(width: column)
+                    } else {
+                        tabletCard(style, width: column)
+                    }
+                }
+                .frame(maxHeight: .infinity)
+                if classic {
+                    HStack(spacing: 22) {
+                        if open { title(compact: true).frame(maxWidth: 310) }
+                        Transport(remote: remote, state: state, primaryOnly: open || size.width < 950)
+                            .frame(width: open || size.width < 950 ? 200 : 310).disabled(busy)
+                        VStack(spacing: 4) {
+                            MusicSlider(remote: remote, state: state, volume: false) { audioDetails = true }
+                            MusicSlider(remote: remote, state: state, volume: true)
+                        }
+                    }
+                    .padding(.horizontal, 22).frame(height: 112)
+                    .background(.regularMaterial, in: .rect(cornerRadius: 26))
+                }
+            }
+            .padding(.horizontal, inset).padding(.top, 10).padding(.bottom, 22)
+            .overlay(alignment: .top) {
+                HStack(spacing: 16) {
+                    toggle(.lyrics, symbol: "quote.bubble", label: "Lyrics", current: panel)
+                    Button(action: sound) {
+                        Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44)
+                    }.accessibilityLabel("Sound settings")
+                    toggle(.queue, symbol: "list.bullet", label: "Playing Next", current: panel)
+                }.frame(width: 180).buttonStyle(.plain).padding(.top, 10)
+            }
+        }
+        .frame(width: size.width, height: size.height)
+        .foregroundStyle(.white)
+        .onChange(of: style) { _, _ in selection = nil }
+        .animation(fade, value: panel)
+        .animation(fade, value: style)
+    }
+
+    private func tabletArt(side: CGFloat, radius: CGFloat) -> some View {
+        ZStack {
+            Sleeve(image: remote.preview?.cover.flatMap { remote.thumbnails[$0] } ?? remote.artwork,
+                   radius: radius)
+            if motion != nil, let url = state.squareCover, remote.preview == nil {
+                MotionCover(url: url, playing: playing && active, onDisplay: { _ in }, square: true)
+                    .id(url)
+            }
+        }
+        .frame(width: side, height: side)
+        .clipShape(.rect(cornerRadius: radius))
+        .accessibilityHidden(true)
+    }
+
+    private func tabletCard(_ style: PadStyle, width: CGFloat) -> some View {
+        VStack(spacing: 8) {
+            title(compact: width < 380)
+            MusicSlider(remote: remote, state: state, volume: false) { audioDetails = true }
+            Transport(remote: remote, state: state, primaryOnly: width < 390)
+                .disabled(busy)
+                .background {
+                    if style == .solarium { Capsule().fill(.ultraThinMaterial) }
+                }
+            MusicSlider(remote: remote, state: state, volume: true)
+        }
+        .padding(.horizontal, 20).frame(width: width, height: 260)
+        .background {
+            if style == .sonoma || style == .solarium || opaque {
+                RoundedRectangle(cornerRadius: style == .solarium ? 44 : 24)
+                    .fill(opaque ? AnyShapeStyle(Color(white: 0.13)) : AnyShapeStyle(Material.regularMaterial))
+            }
+        }
     }
 
     private func content(_ proxy: GeometryProxy) -> some View {
@@ -903,5 +1046,58 @@ private struct MusicSlider: View {
 
     private func send(_ value: Double, from snapshot: Snapshot) {
         remote.send(action, .number(Int(min(upper, max(0, value)).rounded())), from: snapshot)
+    }
+}
+
+enum PadStyle: String, CaseIterable, Hashable {
+    case solarium = "Solarium", sonoma = "Sonoma", spectrum = "Spectrum Deck"
+    case minimal = "Minimal", one = "One", classic = "One Classic"
+}
+
+struct PadStylePicker: View {
+    @Binding var selection: PadStyle
+    var label = "Immersive style"
+    var body: some View {
+        Picker(label, selection: $selection) {
+            ForEach(PadStyle.allCases, id: \.self) { style in
+                Text(style.rawValue).tag(style)
+            }
+        }
+    }
+}
+
+// Plot actual peak history, not synthetic frequency bands.
+private struct PadLevels: View {
+    let meter: MusicEnvelope
+    let running: Bool
+    let wave: Bool
+    @State private var samples = Array(repeating: 0.0, count: 96)
+    var body: some View {
+        Canvas { context, size in
+            let step = size.width / CGFloat(samples.count)
+            var path = Path()
+            for (i, sample) in samples.enumerated() {
+                let x = CGFloat(i) * step
+                let height = size.height * (0.015 + 0.44 * CGFloat(sample))
+                if wave {
+                    let point = CGPoint(x: x, y: size.height * 0.68 + sin(CGFloat(i) * 0.13) * (36 + height * 0.35))
+                    if i == 0 { path.move(to: point) } else { path.addLine(to: point) }
+                } else {
+                    path.addRoundedRect(in: CGRect(x: x, y: size.height - height, width: step * 0.64, height: height),
+                                        cornerSize: CGSize(width: 4, height: 4))
+                }
+            }
+            if wave { context.stroke(path, with: .color(.white.opacity(0.24)), lineWidth: 3) }
+            else { context.fill(path, with: .color(.white.opacity(0.30))) }
+        }
+        .task(id: running) {
+            guard running else { return }
+            while !Task.isCancelled {
+                samples.removeFirst()
+                samples.append(meter.strength(at: ProcessInfo.processInfo.systemUptime))
+                do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+            }
+        }
+        .allowsHitTesting(false).accessibilityHidden(true)
     }
 }

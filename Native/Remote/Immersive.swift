@@ -15,6 +15,8 @@ struct Immersive: View {
     @State private var barFrame = CGRect.zero
     @State private var barInline = false
     private var playerVisible: Bool { playerOpen || (!remote.remembered && pane == .home) }
+    @AppStorage("padLandscapeStyle") private var landscapeStyle = PadStyle.solarium
+    @AppStorage("padPortraitStyle") private var portraitStyle = PadStyle.sonoma
     @AppStorage("motionCovers") private var motionCovers = true
     @AppStorage("suggestHandoff") private var suggestHandoff = true
     @Environment(\.scenePhase) private var phase
@@ -61,6 +63,7 @@ struct Immersive: View {
                 Tab("Lyrics", systemImage: "quote.bubble", value: Pane.lyrics) { content(.lyrics) }
             }
         }
+        .tabViewStyle(.sidebarAdaptable)
         .tint(Color(red: 1, green: 0.22, blue: 0.36))
         .modifier(PlayerAccessory(remote: remote, frame: $barFrame, inline: $barInline, covered: playerOpen, enabled: remote.remembered || pane != .home,
                                   expand: expandPlayer))
@@ -168,6 +171,12 @@ struct Immersive: View {
                     Toggle(isOn: $suggestHandoff) { Label("Suggest handoff", systemImage: "iphone.and.arrow.forward") }
                 }
                 Section {
+                    if UIDevice.current.userInterfaceIdiom == .pad {
+                        PadStylePicker(selection: $landscapeStyle, label: "Landscape")
+                        PadStylePicker(selection: $portraitStyle, label: "Portrait")
+                        Text("Spectrum Deck shows recent Cider volume peaks. Narrow windows use the compact player.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
                     Toggle(isOn: $motionCovers) { Label("Animated artwork", systemImage: "livephoto") }
                     NavigationLink {
                         LyricTimingControls().padding().navigationTitle("Word timing")
@@ -239,7 +248,7 @@ struct Immersive: View {
                         }
                     } footer: {
                         Text(remote.remembered
-                             ? "This iPhone or iPad reconnects when you open Swift Cider. To block access from the PC, choose Forget phone in the tray menu."
+                             ? "This iPhone or iPad reconnects when you open Swift Cider. To block access from the PC, choose Forget all devices in the tray menu."
                              : "Temporary connection. Remove the trial permission in Cider when finished.")
                     }
                 }
@@ -345,7 +354,7 @@ struct Immersive: View {
                     Spacer()
                     if remote.denied {
                         ContentUnavailableView("Access denied", systemImage: "lock.fill",
-                                               description: Text("Check the helper in the Windows tray. If this phone was forgotten, tap Cider, forget this PC and pair again."))
+                                               description: Text("Check the helper in the Windows tray. If this device was forgotten, tap Cider, forget this PC and pair again."))
                     } else if remote.offline && remote.remembered {
                         ContentUnavailableView("Waiting for your PC", systemImage: "desktopcomputer",
                                                description: Text("Open Cider on the PC and check Tailscale. Swift Cider will reconnect automatically."))

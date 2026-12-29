@@ -124,7 +124,19 @@ final class Remote {
             } catch LinkError.storage {
                 guard generation == id else { return }
                 storageIssue = true
-                disconnect("Couldn’t save this pairing in Keychain. Check LiveContainer and use Pair phone on the PC to retry.")
+                disconnect("Couldn’t save this pairing in Keychain. Check LiveContainer and use Pair device on the PC to retry.")
+            } catch LinkError.denied {
+                if generation == id { disconnect("The PC rejected this code or device. Check the Tailscale account and choose Pair device for a fresh code.") }
+            } catch let error as URLError {
+                guard generation == id else { return }
+                switch error.code {
+                case .cannotFindHost, .dnsLookupFailed:
+                    disconnect("Cannot find the PC. Check Tailscale and MagicDNS on this device.")
+                case .secureConnectionFailed, .serverCertificateUntrusted, .serverCertificateHasBadDate:
+                    disconnect("Cannot verify the PC certificate. Check the clock and Tailscale HTTPS on your PC.")
+                default:
+                    disconnect("Cannot reach the PC (\(error.errorCode)). Check the helper and Tailscale on both devices.")
+                }
             } catch {
                 if generation == id { disconnect("Pairing failed. Check Tailscale and scan a fresh code.") }
             }

@@ -28,6 +28,9 @@ private struct Root: View {
         .preferredColorScheme(.dark)
         .tint(.white)
         .onChange(of: phase, initial: true) { _, value in
+            // A network permission prompt briefly makes the scene inactive.
+            // Only a real background transition should cancel an in-flight claim.
+            if value == .inactive && remote.connecting { return }
             remote.foreground(value == .active)
             if value == .active { remote.restore() }
         }
@@ -90,7 +93,7 @@ private struct PairScreen: View {
                                 .font(.headline).padding(.horizontal, 14).padding(.vertical, 6)
                         }
                         .buttonStyle(.glassProminent).tint(.pink)
-                        Text("Connect both devices to Tailscale. Choose Pair phone in the Swift Cider menu on your PC, then scan once.")
+                        Text("Connect this device and your PC to Tailscale. Choose Pair device on the PC. Use a new code for each iPhone or iPad.")
                             .font(.footnote).foregroundStyle(.secondary)
                         HandoffButton(remote: remote).buttonStyle(.glass)
                         if remote.storageIssue {
