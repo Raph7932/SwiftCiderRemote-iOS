@@ -690,6 +690,35 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(tablet.width, 1024)
     }
 
+    func testLockScreenSelectsVariantsBySystemSupport() throws {
+        let item = try load(["motionURL":"https://mvod.itunes.apple.com/art/tall.m3u8",
+                             "motionSquareURL":"https://mvod.itunes.apple.com/art/square.m3u8"])
+        let tall = try XCTUnwrap(item.animatedCover)
+        let square = try XCTUnwrap(item.squareCover)
+        let tallRequest = ArtworkPlaylist.Request(source: tall, shapes: [.tall])
+        let squareRequest = ArtworkPlaylist.Request(source: square, shapes: [.square])
+        func plan(_ supported: Set<ArtworkPlaylist.Shape>) -> [ArtworkPlaylist.Request] {
+            ArtworkPlaylist.lockScreenRequests(primary: tall, square: square, supported: supported)
+        }
+        XCTAssertEqual(plan([.square]), [squareRequest])
+        XCTAssertEqual(plan([.tall]), [tallRequest])
+        XCTAssertEqual(plan([.square, .tall]), [squareRequest, tallRequest])
+        XCTAssertTrue(plan([]).isEmpty)
+    }
+
+    func testLockScreenDeduplicatesSquareOnlyAndHandlesLegacyVideos() throws {
+        let url = try XCTUnwrap(ArtworkPlaylist.url("https://mvod.itunes.apple.com/art/album.m3u8"))
+        let both: Set<ArtworkPlaylist.Shape> = [.tall, .square]
+        let squareRequest = ArtworkPlaylist.Request(source: url, shapes: [.square])
+        XCTAssertEqual(ArtworkPlaylist.lockScreenRequests(primary: url, square: url, supported: both), [squareRequest])
+        XCTAssertEqual(ArtworkPlaylist.lockScreenRequests(primary: nil, square: url, supported: both), [squareRequest])
+        XCTAssertTrue(ArtworkPlaylist.lockScreenRequests(primary: url, square: url, supported: [.tall]).isEmpty)
+        XCTAssertTrue(ArtworkPlaylist.lockScreenRequests(primary: nil, square: nil, supported: both).isEmpty)
+        XCTAssertEqual(ArtworkPlaylist.lockScreenRequests(primary: url, square: nil, supported: both),
+                       [ArtworkPlaylist.Request(source: url, shapes: both)])
+        XCTAssertEqual(ArtworkPlaylist.lockScreenRequests(primary: url, square: nil, supported: [.square]), [squareRequest])
+    }
+
     func testLockVideoSelectsOnlyExactSupportedShape() throws {
         let base = try XCTUnwrap(URL(string: "https://mvod.itunes.apple.com/art/master.m3u8"))
         let master = """
@@ -1094,6 +1123,25 @@ final class ProtocolTests: XCTestCase {
         for invalid in [": level 256", ": level -1", ": level +1", ": level 1.5", "data: 40", ": level 0000"] {
             XCTAssertNil(MusicEnvelope.parse(invalid))
         }
+    }
+
+    func testWaveformShowsOnlyRecentCiderSamples() {
+        let meter = MusicEnvelope()
+        XCTAssertEqual(meter.waveform(at: 2), Array(repeating: 0, count: 7))
+        meter.accept(255, at: 2)
+        let loud = meter.waveform(at: 2)
+        XCTAssertEqual(loud.last, 1)
+        meter.accept(0, at: 2.03)
+        let after = meter.waveform(at: 2.04)
+        XCTAssertEqual(after[5], 1)
+        XCTAssertEqual(after[6], 0)
+        XCTAssertLessThan(meter.waveform(at: 2.36)[5], 0.04)
+        XCTAssertEqual(meter.waveform(at: 2.7).max(), 0)
+        meter.accept(34, at: 2.71)
+        XCTAssertGreaterThan(meter.waveform(at: 2.71)[6], 0)
+        XCTAssertEqual(meter.waveform(at: 2.71)[4], 0)
+        meter.reset()
+        XCTAssertEqual(meter.waveform(at: 2.72).max(), 0)
     }
 
     func testPulseNeedsRealEnergyAndDecays() {
