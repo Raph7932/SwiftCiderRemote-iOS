@@ -17,10 +17,20 @@ final class SystemPlayer {
     private var previousOptions: AVAudioSession.CategoryOptions = []
     private var artwork: MPMediaItemArtwork?
     private var image: UIImage?
-    private var motionTask: Task<Void, Never>?
-    private var source: URL?
-    private var clip: LockArtwork?
-    private(set) var motionStatus = "Still"
+    private var motionRequests: [ArtworkPlaylist.Request] = []
+    private var motionTasks: [Task<Void, Never>] = []
+    private var clips: [ArtworkPlaylist.Request: LockArtwork] = [:]
+    private var motionErrors: [ArtworkPlaylist.Request: String] = [:]
+    private var stillReason = "Still"
+    var motionStatus: String {
+        guard !motionRequests.isEmpty else { return stillReason }
+        return motionRequests.map { request in
+            if let clip = clips[request] { return "\(clip.shape.rawValue) sent" }
+            let label = request.shapes.count == 1 ? request.shapes.first?.rawValue : nil
+            let detail = motionErrors[request] ?? "Preparing"
+            return label.map { "\($0) \(detail)" } ?? detail
+        }.joined(separator: " · ")
+    }
     private var cue: AVAudioPlayer?
     private(set) var keeping = false
     #if PRIVATE_PLAYER
@@ -56,7 +66,7 @@ final class SystemPlayer {
         switch decision {
         case .wait: return
         case .otherAudio:
-            status = "Waiting for phone audio"
+            status = "Waiting for other audio"
         case .start:
             start(remote)
             if enabled { keepActive(remote) }
@@ -117,7 +127,7 @@ final class SystemPlayer {
                 if self?.session == id { self?.stop("Media services restarted", release: false) }
             }
         }
-        status = "Sent to iOS"
+        status = "Sent to Now Playing"
         publish(item, position: remote.position, cover: remote.artwork)
     }
 
@@ -170,44 +180,58 @@ final class SystemPlayer {
         }
         if let artwork { info[MPMediaItemPropertyArtwork] = artwork }
         let animated = UserDefaults.standard.object(forKey: "motionCovers") as? Bool ?? true
-        let url = animated && !UIAccessibility.isReduceMotionEnabled ? item.animatedCover : nil
-        let centerInfo = MPNowPlayingInfoCenter.default()
-        if source == url, let clip { info[clip.key] = clip.value }
-        centerInfo.nowPlayingInfo = info
-        if source != url { updateAnimation(url) }
+        let supported = LockArtwork.supportedShapes
+        let reduced = UIAccessibility.isReduceMotionEnabled
+        let requests = animated && !reduced ? ArtworkPlaylist.lockScreenRequests(
+            primary: item.animatedCover, square: item.squareCover, supported: supported
+        ) : []
+        if requests.isEmpty {
+            if !animated { stillReason = "Animated artwork off" }
+            else if reduced { stillReason = "Reduce Motion on" }
+            else if supported.isEmpty { stillReason = "Unsupported on device" }
+            else if item.animatedCover == nil && item.squareCover == nil { stillReason = "No video for this song" }
+            else { stillReason = "No matching format" }
+        }
+        if motionRequests == requests {
+            for clip in clips.values { info[clip.key] = clip.value }
+        }
+        // Remove old metadata before releasing its temporary video files.
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        if motionRequests != requests { updateAnimation(requests) }
     }
 
-    private func updateAnimation(_ url: URL?) {
-        motionTask?.cancel()
-        motionTask = nil
-        source = url
-        clip = nil
-        motionStatus = "Still"
-        guard let url, enabled else { return }
-        let keys = MPNowPlayingInfoCenter.supportedAnimatedArtworkKeys
-        let tall = keys.contains(MPNowPlayingInfoProperty3x4AnimatedArtwork)
-        let square = keys.contains(MPNowPlayingInfoProperty1x1AnimatedArtwork)
-        guard tall || square else { motionStatus = "Unavailable on iOS"; return }
-        motionStatus = "Preparing video"
+    private func updateAnimation(_ requests: [ArtworkPlaylist.Request]) {
+        for task in motionTasks { task.cancel() }
+        motionTasks.removeAll()
+        motionRequests = requests
+        clips.removeAll()
+        motionErrors.removeAll()
         let id = session
-        motionTask = Task { [weak self] in
-            do {
-                let asset = try await LockArtwork.load(url, tall: tall, square: square)
-                guard !Task.isCancelled, let self, self.session == id, self.source == url,
-                      var info = MPNowPlayingInfoCenter.default().nowPlayingInfo else { return }
-                self.clip = asset
-                info[asset.key] = asset.value
-                MPNowPlayingInfoCenter.default().nowPlayingInfo = info
-                self.motionStatus = "Video sent to iOS"
-            } catch {
-                guard !Task.isCancelled, let self, self.session == id, self.source == url else { return }
-                switch error {
-                case LockArtwork.Failure.playlist: self.motionStatus = "No compatible video"
-                case LockArtwork.Failure.unsupported: self.motionStatus = "Unsupported shape"
-                case LockArtwork.Failure.format: self.motionStatus = "Incompatible file"
-                default: self.motionStatus = "Video unavailable"
+        // Each supported variant can succeed independently. Merge into the
+        // latest metadata so a slow download cannot rewind the playback clock.
+        for request in requests {
+            motionTasks.append(Task { [weak self] in
+                do {
+                    let asset = try await LockArtwork.load(request)
+                    guard !Task.isCancelled, let self, self.session == id, self.motionRequests == requests else { return }
+                    let center = MPNowPlayingInfoCenter.default()
+                    guard var info = center.nowPlayingInfo else {
+                        self.motionErrors[request] = "Session unavailable"
+                        return
+                    }
+                    self.clips[request] = asset
+                    for clip in self.clips.values { info[clip.key] = clip.value }
+                    center.nowPlayingInfo = info
+                } catch {
+                    guard !Task.isCancelled, let self, self.session == id, self.motionRequests == requests else { return }
+                    switch error {
+                    case LockArtwork.Failure.playlist: self.motionErrors[request] = "No compatible video"
+                    case LockArtwork.Failure.unsupported: self.motionErrors[request] = "Unsupported shape"
+                    case LockArtwork.Failure.format: self.motionErrors[request] = "Incompatible file"
+                    default: self.motionErrors[request] = "Video unavailable"
+                    }
                 }
-            }
+            })
         }
     }
 
@@ -244,7 +268,7 @@ final class SystemPlayer {
         cue?.stop()
         cue = nil
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
-        updateAnimation(nil)
+        updateAnimation([])
         image = nil
         artwork = nil
         let audio = AVAudioSession.sharedInstance()
@@ -345,6 +369,8 @@ struct LockScreenSettings: View {
                 }
                 #endif
                 LabeledContent("Lock Screen artwork", value: player.motionStatus)
+                let formats = LockArtwork.supportedShapes.map(\.rawValue).sorted()
+                LabeledContent("Supported artwork formats", value: formats.isEmpty ? "None" : formats.joined(separator: ", "))
                 LabeledContent("Commands received", value: String(player.commands))
                 if !player.keeping {
                     Button("Play a short test sound on this device") { player.playTestSound() }
@@ -353,7 +379,7 @@ struct LockScreenSettings: View {
             }
         } footer: {
             #if PRIVATE_PLAYER
-            Text("Starts automatically when Swift Cider connects to a song on your PC. Waits for other phone audio to stop. Uses silent audio and battery to keep controls and artwork available while locked.")
+            Text("Starts automatically when Swift Cider connects to a song on your PC and other local audio stops. Uses silent audio and battery to keep controls and artwork available while locked. Tap the cover on the Lock Screen to expand it. Your device chooses whether to animate it.")
             #else
             Text("For this session only. iOS may show the song and artwork while locked and pause other audio. Music stays on your PC. Controls may go idle while locked.")
             #endif

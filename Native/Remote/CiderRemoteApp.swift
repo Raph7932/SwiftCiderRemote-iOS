@@ -11,6 +11,7 @@ struct CiderRemoteApp: App {
 
 private struct Root: View {
     @State private var remote = Remote()
+    @State private var opening = true
     @Environment(\.scenePhase) private var phase
 
     var body: some View {
@@ -32,8 +33,51 @@ private struct Root: View {
             // Only a real background transition should cancel an in-flight claim.
             if value == .inactive && remote.connecting { return }
             remote.foreground(value == .active)
-            if value == .active { remote.restore() }
+            if value == .background { opening = true }
+            if value == .active {
+                remote.restore()
+                if opening { remote.checkTailscaleOnOpen() }
+                opening = false
+            }
         }
+    }
+}
+
+struct TailscaleSettings: View {
+    let remote: Remote
+    @AppStorage(TailscaleLaunch.fallbackKey) private var fallbackOnly = false
+    @AppStorage(TailscaleLaunch.enabledKey) private var automatic = false
+
+    var body: some View {
+        Form {
+            Section {
+                LabeledContent("Saved PC", value: remote.status)
+                Button("Retry connection") { remote.reload() }
+            } footer: {
+                Text("Swift Cider looks up your PC when it opens. Choose one of the setups below on each device.")
+            }
+            Section("Connect without switching apps") {
+                Text("In Tailscale, tap your profile picture, then enable VPN On Demand. Set Wi-Fi and Mobile Data, if available, to Do Nothing and enable MagicDNS matching.")
+                Text("Requests for any *.ts.net address can then start Tailscale. Connecting to a different VPN can disable this rule until you reconnect Tailscale manually.")
+                    .font(.footnote).foregroundStyle(.secondary)
+                Link("Tailscale setup guide", destination: URL(string: "https://tailscale.com/docs/features/client/ios-vpn-on-demand")!)
+            }
+            Section {
+                Text("Create a shortcut named “\(TailscaleLaunch.name)”. Add Tailscale’s Connect action, then Open App and select Swift Cider. If you use LiveContainer, select that instead.")
+                Link("Create shortcut", destination: URL(string: "shortcuts://create-shortcut")!)
+                Button("Test shortcut") { remote.runTailscaleShortcut() }
+                Toggle("Run shortcut on open", isOn: $automatic)
+                if automatic {
+                    Toggle("Only if the PC name fails to resolve", isOn: $fallbackOnly)
+                }
+            } header: {
+                Text("Connect from Swift Cider only")
+            } footer: {
+                Text("When enabled, opening Swift Cider runs the shortcut at most once every 90 seconds to prevent loops. The optional fallback waits for two retries first. Tailscale may replace your current VPN.")
+            }
+        }
+        .navigationTitle("Tailscale")
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 

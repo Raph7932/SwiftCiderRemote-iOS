@@ -36,7 +36,7 @@ struct Immersive: View {
         guard motionCovers, !remote.offline, phase != .background,
               remote.state?.state == .playing || remote.state?.state == .paused,
               !info, !showSound, !showHandoff, !reduceMotion, !reduceTransparency else { return nil }
-        return remote.state?.animatedCover
+        return remote.state?.animatedCover ?? remote.state?.squareCover
     }
 
     private var playing: Bool { remote.state?.state == .playing && !remote.offline }
@@ -162,6 +162,11 @@ struct Immersive: View {
                             Image(systemName: "chevron.right").font(.footnote.bold()).foregroundStyle(.tertiary)
                         }.contentShape(Rectangle()).padding(.vertical, 5)
                     }.buttonStyle(.plain)
+                    NavigationLink {
+                        TailscaleSettings(remote: remote)
+                    } label: {
+                        Label("Tailscale", systemImage: "network")
+                    }
                 }
                 Section("Playback") {
                     Button { showSound = true } label: {
@@ -402,7 +407,7 @@ struct Immersive: View {
                 Button("Retry") { remote.reload() }.buttonStyle(.glass)
             } else if remote.changingTrack {
                 HStack(spacing: 8) {
-                    if remote.preview == nil || page != .player { TransitionWave() }
+                    if remote.preview == nil || page != .player { ProgressView().controlSize(.small) }
                     Text(remote.writing == "previous" ? "Going back" : "Changing track")
                         .font(.subheadline.weight(.medium))
                 }
@@ -529,7 +534,7 @@ private struct PlayerSurface: View {
                             Text(verbatim: row.title).font(.headline).lineLimit(1)
                         }
                         Spacer(minLength: 0)
-                        TransitionWave()
+                        ProgressView().controlSize(.small)
                     }
                     .padding(12)
                     .glassEffect(.regular, in: .rect(cornerRadius: 18))
@@ -541,20 +546,31 @@ private struct PlayerSurface: View {
     }
 }
 
-// Indeterminate motion, never a guessed timer for a desktop transition.
-struct TransitionWave: View {
+// A quiet or disconnected source settles to dots. Each bar represents a
+// different recent sample from Cider, shared across all visible player views.
+struct PlaybackWave: View {
+    let meter: MusicEnvelope
+    let playing: Bool
+    var width: CGFloat = 24
+    var height: CGFloat = 18
     @Environment(\.accessibilityReduceMotion) private var reduce
+    @Environment(\.scenePhase) private var scene
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: reduce)) { _ in
-            let t = reduce ? 0.0 : ProcessInfo.processInfo.systemUptime
-            HStack(spacing: 2) {
-                ForEach(0..<5, id: \.self) { i in
-                    let wave = sin(t * 6 - Double(i) * 0.82)
-                    Capsule().frame(width: 3, height: CGFloat(5 + 14 * wave * wave))
+        let live = playing && scene == .active && !reduce
+        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !live)) { _ in
+            let levels = meter.waveform(at: ProcessInfo.processInfo.systemUptime)
+            let pitch = width / CGFloat(levels.count)
+            HStack(spacing: pitch * 0.34) {
+                ForEach(levels.indices, id: \.self) { index in
+                    let amount = live ? CGFloat(levels[index]) : 0
+                    let base = pitch * 0.66
+                    Capsule().frame(width: base, height: base + (height - base) * amount)
                 }
-            }.frame(width: 24, height: 20)
-        }.accessibilityHidden(true)
+            }
+            .frame(width: width, height: height)
+        }
+        .allowsHitTesting(false).accessibilityHidden(true)
     }
 }
 

@@ -155,15 +155,19 @@ struct QueueView: View {
                     }.lineLimit(1)
                     Spacer(minLength: 0)
                     if current {
-                        Image(systemName: state.state == .playing ? "waveform" : "pause.fill")
-                            .foregroundStyle(.pink).padding(.trailing, 10)
+                        Group {
+                            if state.state == .playing {
+                                PlaybackWave(meter: remote.meter, playing: visible && !remote.offline)
+                            } else { Image(systemName: "pause.fill") }
+                        }
+                        .foregroundStyle(.pink).padding(.trailing, 10)
                     }
                 }.frame(maxWidth: .infinity, minHeight: 52, alignment: .leading).contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(current || !row.selectable || state.tickets["jump"] == nil)
             if remote.preview?.index == row.index {
-                TransitionWave().padding(.trailing, 8)
+                ProgressView().controlSize(.small).padding(.trailing, 8)
             } else if up || down {
                 Menu {
                     if up { Button("Move up", systemImage: "arrow.up") {
@@ -219,15 +223,21 @@ struct LyricsView: View {
     let visible: Bool
     var immersive = false
     var embedded = false
+    var padSize: CGFloat? = nil
     @State private var focusLine: Int?
     @State private var viewport: CGFloat = 500
     private var anchor: UnitPoint {
-        UnitPoint(x: 0.5, y: embedded ? min(0.42, 77 / max(1, viewport - 70)) : 0.32)
+        if padSize != nil { return .center }
+        return UnitPoint(x: 0.5, y: embedded ? min(0.42, 77 / max(1, viewport - 70)) : 0.32)
     }
     @Environment(\.accessibilityReduceMotion) private var reduce
     @Environment(\.accessibilityVoiceOverEnabled) private var voiceOver
     @State private var follow = true
     @State private var selectedLines: IndexSet?
+    private var lyricFont: Font {
+        if let padSize { return .system(size: padSize, weight: .bold) }
+        return immersive && !embedded ? .title.bold() : .largeTitle.weight(.bold)
+    }
     private var stopped: Bool { !visible || remote.state?.state != .playing || remote.offline }
 
     var body: some View {
@@ -237,13 +247,13 @@ struct LyricsView: View {
             let focus = focusLine ?? current
             ScrollViewReader { proxy in
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: immersive ? 19 : 25) {
+                    LazyVStack(alignment: .leading, spacing: padSize.map { $0 * 0.67 } ?? (immersive ? 19 : 25)) {
                         ForEach(lyrics.lines.indices, id: \.self) { index in
                             let line = lyrics.lines[index]
                             let selected = active.contains(index)
                             let distance = selected ? 0 : abs(index - (focus ?? index))
                             selectableLine(line, selected: selected, row: index, proxy: proxy)
-                                .font(immersive && !embedded ? .title.bold() : .largeTitle.weight(.bold))
+                                .font(lyricFont)
                                 .foregroundStyle(.white)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .scaleEffect(distance == 0 || reduce || !lyrics.timed ? 1 : 0.965, anchor: .leading)
@@ -256,10 +266,14 @@ struct LyricsView: View {
                         }
                     }
                     .padding(.horizontal, immersive ? 12 : 28)
-                    .padding(.top, embedded ? 76 : 48).padding(.bottom, max(270, viewport - 94))
+                    .padding(.top, padSize != nil && lyrics.timed ? viewport / 2 : (embedded ? 76 : 48))
+                    .padding(.bottom, padSize != nil ? viewport / 2 : max(270, viewport - 94))
                 }
                 .scrollIndicators(.hidden)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { viewport = $0 }
+                .onChange(of: viewport) { _, _ in
+                    if padSize != nil, follow, let focus, !voiceOver { proxy.scrollTo(focus, anchor: .center) }
+                }
                 .onScrollPhaseChange { _, phase in
                     if phase == .interacting { follow = false }
                 }

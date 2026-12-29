@@ -55,7 +55,7 @@ struct MusicPlayer: View {
                 Group {
                     if UIDevice.current.userInterfaceIdiom == .pad,
                        proxy.size.width >= 740, proxy.size.height >= 560 {
-                        tablet(proxy.size)
+                        tablet(proxy.size, edge: edge)
                     } else {
                         content(proxy)
                     }
@@ -139,112 +139,116 @@ struct MusicPlayer: View {
         if reading { withAnimation(reduce ? nil : .spring(duration: 0.28, bounce: 0.16)) { reading = false } }
     }
 
-    private func tablet(_ size: CGSize) -> some View {
+    @State private var padVolume = false
+    @AppStorage("motionCovers") private var animatedArtwork = true
+
+    private func tablet(_ size: CGSize, edge: EdgeInsets) -> some View {
         let landscape = size.width > size.height
         let style = landscape ? landscapeStyle : portraitStyle
-        let panel = selection ?? (style == .one && hasLyrics ? .lyrics : .artwork)
-        let open = panel != .artwork
-        let classic = style == .classic
-        let full = style == .solarium && !opaque
-        let inset = min(58, size.width * 0.043)
-        let column = (size.width - 3 * inset) / 2
-        let room = size.height - (classic ? 236 : 100)
-        let side = min(column, room) * (style == .spectrum ? 0.79 : 1)
+        let panel = selection ?? style.initialPanel(hasLyrics: hasLyrics)
+        let layout = PadLayout(size: size, style: style, panel: panel)
+        let w = size.width + edge.leading + edge.trailing
+        let h = size.height + edge.top + edge.bottom
         return ZStack {
-            backdrop(dark: open, wide: true, fullBleed: false)
-                .ignoresSafeArea()
-            if (full || (style == .sonoma && !opaque)) && remote.artwork != nil {
-                tabletArt(side: full ? max(size.width, size.height) : size.height, radius: 0)
-                    .frame(width: size.width, height: size.height, alignment: .leading).clipped()
-                    .mask(LinearGradient(colors: [.white, .white.opacity(full ? 0.7 : 0.45), .clear],
-                                         startPoint: .leading, endPoint: .trailing))
-                    .overlay(.black.opacity(open ? 0.43 : 0.22))
-                    .allowsHitTesting(false)
+            ArtworkMesh(cover: remote.cover, meter: remote.meter, playing: playing,
+                        visible: active, shade: 0.05)
+                .saturation(1.3)
+                .frame(width: w, height: h)
+                .offset(x: (edge.trailing - edge.leading) / 2, y: (edge.bottom - edge.top) / 2)
+            if style == .minimal { PadWaves(playing: playing && active) }
+            if style == .spectrum {
+                PadSpectrum(remote: remote, playing: playing && active).slot(layout.stage)
             }
-            if style == .spectrum || style == .minimal {
-                PadLevels(meter: remote.meter, running: playing && active && !reduce,
-                          wave: style == .minimal)
+            Color.clear.contentShape(Rectangle()).gesture(dismissDrag)
+            padArtwork(layout, edge: edge)
+            if panel != .artwork {
+                padPanel(panel, layout: layout)
+                    .slot(layout.details)
+                    .transition(.opacity.combined(with: .scale(scale: reduce ? 1 : 0.94)))
             }
-            VStack(spacing: 12) {
-                HStack {
-                    Button(action: dismiss) {
-                        Image(systemName: "chevron.down").frame(width: 44, height: 44)
-                    }.accessibilityLabel("Minimise Now Playing")
-                    Spacer()
-                    if remote.offline {
-                        Button("Reconnect to Cider") { remote.reload() }
-                    }
-                    Spacer()
-                    Menu {
-                        PadStylePicker(selection: landscape ? $landscapeStyle : $portraitStyle)
-                    } label: {
-                        Label(style.rawValue, systemImage: "rectangle.on.rectangle")
-                            .font(.headline).frame(minHeight: 44)
-                    }.accessibilityLabel("Immersive style, " + style.rawValue)
+            if style == .sonoma {
+                HStack(spacing: 0) {
+                    padSong
+                    Transport(remote: remote, state: state, primaryOnly: true, compact: true)
+                        .frame(width: 132).disabled(busy)
                 }
-                .buttonStyle(.plain).simultaneousGesture(dismissDrag)
-                HStack(spacing: inset) {
-                    VStack(spacing: 14) {
-                        let stacked = open && !classic
-                        let edge = stacked ? min(column, max(110, room - 284)) : side
-                        if remote.artwork == nil || (!full && (style != .sonoma || opaque)) {
-                            tabletArt(side: edge, radius: style == .minimal ? 6 : 20)
-                                .shadow(color: .black.opacity(0.35), radius: 24, y: 14)
-                                .simultaneousGesture(dismissDrag)
-                        } else {
-                            Color.clear.frame(height: edge).contentShape(Rectangle()).gesture(dismissDrag)
-                        }
-                        if stacked { tabletCard(style, width: column) }
-                    }.frame(width: column)
-                    if open {
-                        panelBody(panel, wide: true)
-                            .padding(.horizontal, 14)
-                            .frame(width: column, height: room)
-                    } else if classic {
-                        title(compact: false).frame(width: column)
-                    } else {
-                        tabletCard(style, width: column)
-                    }
-                }
-                .frame(maxHeight: .infinity)
-                if classic {
-                    HStack(spacing: 22) {
-                        if open { title(compact: true).frame(maxWidth: 310) }
-                        Transport(remote: remote, state: state, primaryOnly: open || size.width < 950)
-                            .frame(width: open || size.width < 950 ? 200 : 310).disabled(busy)
-                        VStack(spacing: 4) {
-                            MusicSlider(remote: remote, state: state, volume: false) { audioDetails = true }
-                            MusicSlider(remote: remote, state: state, volume: true)
-                        }
-                    }
-                    .padding(.horizontal, 22).frame(height: 112)
-                    .background(.regularMaterial, in: .rect(cornerRadius: 26))
-                }
+                    .frame(width: min(416, layout.stage.width - 36))
+                    .background { padGlass(12) }
+                    .position(x: layout.stage.midX, y: layout.stage.maxY - (layout.stacked ? 32 : (layout.split || layout.canvas.width >= 960 ? 46 : 94)))
             }
-            .padding(.horizontal, inset).padding(.top, 10).padding(.bottom, 22)
-            .overlay(alignment: .top) {
-                HStack(spacing: 16) {
-                    toggle(.lyrics, symbol: "quote.bubble", label: "Lyrics", current: panel)
-                    Button(action: sound) {
-                        Image(systemName: "slider.horizontal.3").frame(width: 44, height: 44)
-                    }.accessibilityLabel("Sound settings")
-                    toggle(.queue, symbol: "list.bullet", label: "Playing Next", current: panel)
-                }.frame(width: 180).buttonStyle(.plain).padding(.top, 10)
-            }
+            padOverlays(layout, landscape: landscape, panel: panel)
         }
         .frame(width: size.width, height: size.height)
         .foregroundStyle(.white)
         .onChange(of: style) { _, _ in selection = nil }
-        .animation(fade, value: panel)
+        .animation(reduce ? nil : .smooth(duration: 0.40), value: panel)
         .animation(fade, value: style)
+    }
+
+    @ViewBuilder private func padArtwork(_ layout: PadLayout, edge: EdgeInsets) -> some View {
+        let style = layout.style
+        let stage = layout.stage
+        let side = layout.side
+        if style.edgeArtwork {
+            // Keep the square intact behind the side mask. Only the exposed
+            // edge fades in Sonoma, where the left side touches the display.
+            let full = side + edge.top + (layout.stacked ? 0 : edge.bottom)
+            let left = style == .sonoma && layout.split
+            let width = min(full, stage.width + (layout.split ? edge.leading : 0))
+            let lead: CGFloat = left ? 0 : 0.22
+            let top = layout.stacked ? -edge.top / 2 : (edge.bottom - edge.top) / 2
+            tabletArt(side: full, radius: 0)
+                .frame(width: width, height: full)
+                .clipped()
+                .mask {
+                    LinearGradient(stops: [
+                        .init(color: left ? .white : .clear, location: 0),
+                        .init(color: .white, location: lead),
+                        .init(color: .white, location: left ? 0.60 : 0.78),
+                        .init(color: .clear, location: 1)
+                    ], startPoint: .leading, endPoint: .trailing)
+                }
+                .mask {
+                    let dissolve = layout.stacked || side < stage.height - 1
+                    LinearGradient(colors: [.white, dissolve ? .clear : .white],
+                                   startPoint: UnitPoint(x: 0.5, y: 0.79), endPoint: .bottom)
+                }
+                .position(x: stage.midX - (layout.split ? edge.leading / 2 : 0), y: stage.midY + top)
+                .allowsHitTesting(false)
+        } else if style == .one {
+            VStack(spacing: 0) {
+                tabletArt(side: side, radius: max(6, side * 0.018))
+                    .shadow(color: .black.opacity(0.18), radius: 16, y: 7)
+                    .simultaneousGesture(dismissDrag)
+                VStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    title(compact: side < 385)
+                    Spacer(minLength: 0)
+                    MusicSlider(remote: remote, state: state, volume: false) { audioDetails = true }
+                    Transport(remote: remote, state: state)
+                        .frame(height: 56).disabled(busy)
+                    Spacer(minLength: 0)
+                }
+                .frame(width: max(260, side), height: layout.controlsHeight)
+            }
+            .position(x: stage.midX, y: stage.midY + (layout.stacked ? 14 : stage.height * 0.018))
+        } else {
+            tabletArt(side: side, radius: style == .minimal ? side * 0.027 : side * 0.014)
+                .shadow(color: .black.opacity(style == .classic ? 0.17 : 0.43),
+                        radius: side * 0.068, y: side * 0.036)
+                .position(x: stage.midX, y: stage.midY)
+                .allowsHitTesting(false)
+        }
     }
 
     private func tabletArt(side: CGFloat, radius: CGFloat) -> some View {
         ZStack {
             Sleeve(image: remote.preview?.cover.flatMap { remote.thumbnails[$0] } ?? remote.artwork,
                    radius: radius)
-            if motion != nil, let url = state.squareCover, remote.preview == nil {
-                MotionCover(url: url, playing: playing && active, onDisplay: { _ in }, square: true)
+            if let motion, remote.preview == nil {
+                let url = state.squareCover ?? motion
+                MotionCover(url: url, playing: playing && active, onDisplay: { _ in },
+                            square: url == state.squareCover)
                     .id(url)
             }
         }
@@ -253,24 +257,200 @@ struct MusicPlayer: View {
         .accessibilityHidden(true)
     }
 
-    private func tabletCard(_ style: PadStyle, width: CGFloat) -> some View {
-        VStack(spacing: 8) {
-            title(compact: width < 380)
-            MusicSlider(remote: remote, state: state, volume: false) { audioDetails = true }
-            Transport(remote: remote, state: state, primaryOnly: width < 390)
-                .disabled(busy)
-                .background {
-                    if style == .solarium { Capsule().fill(.ultraThinMaterial) }
-                }
-            MusicSlider(remote: remote, state: state, volume: true)
-        }
-        .padding(.horizontal, 20).frame(width: width, height: 260)
-        .background {
-            if style == .sonoma || style == .solarium || opaque {
-                RoundedRectangle(cornerRadius: style == .solarium ? 44 : 24)
-                    .fill(opaque ? AnyShapeStyle(Color(white: 0.13)) : AnyShapeStyle(Material.regularMaterial))
+    private func padGlass(_ radius: CGFloat) -> some View {
+        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
+        return shape.fill(opaque ? Color(white: 0.11) : .black.opacity(0.36))
+            .background(.ultraThinMaterial, in: shape)
+            .overlay(shape.strokeBorder(.white.opacity(0.16), lineWidth: 0.75))
+            .shadow(color: .black.opacity(0.17), radius: 9, y: 4)
+            .allowsHitTesting(false)
+    }
+
+    private func padPanel(_ panel: PlayerPanel, layout: PadLayout) -> some View {
+        let glass = layout.style.glassPanel
+        let width = layout.details.width
+        let radius = min(27, width * 0.043)
+        return Group {
+            if panel == .queue {
+                panelBody(panel, wide: true)
+                    .padding(.horizontal, width * 0.039)
+                    .padding(.vertical, glass ? 16 : 0)
+            } else {
+                LyricsView(remote: remote, lyrics: state.assets?.lyrics, visible: active,
+                           immersive: true, embedded: true, padSize: layout.lyricSize)
+                    .id(state.context)
+                    .padding(.horizontal, glass ? max(0, width * 0.063 - 12) : 0)
+                    .mask {
+                        LinearGradient(stops: [
+                            .init(color: .clear, location: 0),
+                            .init(color: .white, location: glass ? 0.18 : 0.21),
+                            .init(color: .white, location: 0.77),
+                            .init(color: .clear, location: 1)
+                        ], startPoint: .top, endPoint: .bottom)
+                    }
+                    .disabled(busy)
+                    .overlay(alignment: .bottomTrailing) {
+                        if state.assets?.lyrics?.timed == true && (glass || layout.stacked) {
+                            padTiming.padding(8)
+                        }
+                    }
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .clipShape(.rect(cornerRadius: glass ? radius : 0))
+        .background { if glass { padGlass(radius) } }
+    }
+
+    private var padTiming: some View {
+        Button { timing = true } label: {
+            Image(systemName: "clock").frame(width: 44, height: 44)
+        }
+        .buttonStyle(.plain).accessibilityLabel("Lyric timing")
+        .background { padGlass(22) }
+    }
+
+    private func padOverlays(_ layout: PadLayout, landscape: Bool, panel: PlayerPanel) -> some View {
+        let style = layout.style
+        let classic = style == .classic
+        let floating = style.floatingControls
+        return VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Button(action: dismiss) {
+                    Image(systemName: "xmark").frame(width: 44, height: 44)
+                }
+                .accessibilityLabel("Minimise Now Playing")
+                .background { padGlass(22) }
+                HStack(spacing: 0) {
+                    Menu {
+                        PadStylePicker(selection: landscape ? $landscapeStyle : $portraitStyle)
+                            .pickerStyle(.inline)
+                        Divider()
+                        Toggle("Animated artwork", isOn: $animatedArtwork)
+                        Button("Audio quality", systemImage: "waveform") { audioDetails = true }
+                        Button("Cider on PC", systemImage: "desktopcomputer", action: connection)
+                    } label: {
+                        Image(systemName: "sidebar.left").frame(width: 44, height: 44)
+                    }
+                    .accessibilityLabel("Immersive style, " + style.rawValue)
+                    padButton("rectangle.inset.filled", "Show artwork only", selected: panel == .artwork) {
+                        selection = .artwork
+                    }
+                    padToggle(.lyrics, "quote.bubble", "Lyrics", panel)
+                }
+                .background { padGlass(22) }
+                Spacer(minLength: 0)
+                if remote.offline {
+                    Button("Reconnect") { remote.reload() }
+                        .padding(.horizontal, 14).frame(height: 44)
+                        .background { padGlass(22) }
+                }
+                if floating {
+                    MusicSlider(remote: remote, state: state, volume: true)
+                        .frame(width: 135).padding(.horizontal, 14)
+                        .background { padGlass(22) }
+                }
+            }
+            .padding(.horizontal, 18).padding(.top, 10)
+            Spacer(minLength: 0)
+            if floating || classic {
+                HStack(spacing: 8) {
+                    Spacer(minLength: 0)
+                    if panel == .lyrics && !layout.stacked && state.assets?.lyrics?.timed == true {
+                        padTiming
+                    }
+                    padTools(panel)
+                        .background { padGlass(22) }
+                }
+                .padding(.trailing, 18).padding(.bottom, classic ? 6 : 12)
+            }
+            if !floating {
+                padRail(layout, panel: panel).padding(.bottom, classic ? 0 : 14)
+            }
+        }
+        .font(.system(size: 16, weight: .medium))
+        .buttonStyle(.plain)
+        .sensoryFeedback(.selection, trigger: selection)
+    }
+
+    private func padButton(_ symbol: String, _ label: String, selected: Bool = false,
+                           perform: @escaping () -> Void) -> some View {
+        Button(action: perform) {
+            Image(systemName: symbol)
+                .foregroundStyle(selected ? Color.cyan : Color.white.opacity(0.9))
+                .frame(width: 34, height: 32)
+                .background(.white.opacity(selected ? 0.12 : 0), in: Capsule())
+                .frame(width: 44, height: 44).contentShape(Rectangle())
+        }
+        .accessibilityLabel(label)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func padToggle(_ target: PlayerPanel, _ symbol: String, _ label: String,
+                           _ current: PlayerPanel) -> some View {
+        padButton(symbol, label, selected: current == target) {
+            if target == .lyrics && current != target && !hasLyrics { remote.retryLyrics() }
+            selection = current.toggling(target)
+        }
+    }
+
+    private func padTools(_ panel: PlayerPanel) -> some View {
+        HStack(spacing: 0) {
+            padToggle(.lyrics, "quote.bubble", "Lyrics", panel)
+            padToggle(.queue, "list.bullet", "Playing Next", panel)
+            padButton("slider.horizontal.3", "Sound settings", perform: sound)
+        }
+    }
+
+    private var padSong: some View {
+        HStack(spacing: 0) {
+            MusicSlider(remote: remote, state: state, volume: false, compact: true)
+                .padding(.leading, 12)
+            PlaybackWave(meter: remote.meter, playing: playing && active && !busy)
+                .padding(.leading, 7)
+            Button { remote.send("favourite", from: state) } label: {
+                Image(systemName: state.favourite == true ? "star.fill" : "star")
+                    .font(.system(size: 14, weight: .medium))
+                    .frame(width: 44, height: 44).contentShape(Rectangle())
+            }
+            .accessibilityLabel(state.favourite == true ? "Remove from Favourites" : "Add to Favourites")
+            .disabled(busy || state.tickets["favourite"] == nil || remote.writing != nil)
+        }
+        .buttonStyle(.plain)
+        .frame(height: 48)
+    }
+
+    private func padRail(_ layout: PadLayout, panel: PlayerPanel) -> some View {
+        let classic = layout.style == .classic
+        let roomy = layout.railWidth >= 850
+        return HStack(spacing: 6) {
+            Transport(remote: remote, state: state, compact: true)
+                .frame(width: 220).disabled(busy)
+            if roomy {
+                TimelineView(.periodic(from: .now, by: 1)) { _ in
+                    Text(clock(remote.position) + " / " + clock(state.duration))
+                        .font(.caption2.monospacedDigit()).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+            Spacer(minLength: 0)
+            padSong
+                .frame(maxWidth: classic ? layout.railWidth * 0.40 : 390)
+                .background(.black.opacity(0.19), in: .rect(cornerRadius: 9))
+            Spacer(minLength: 0)
+            if classic {
+                MusicSlider(remote: remote, state: state, volume: true).frame(width: 135)
+                padButton("waveform", "Audio quality") { audioDetails = true }
+            } else {
+                padButton("speaker.wave.2.fill", "Cider volume") { padVolume = true }
+                    .popover(isPresented: $padVolume) {
+                        MusicSlider(remote: remote, state: state, volume: true)
+                            .padding().frame(width: 260)
+                    }
+                padTools(panel)
+            }
+        }
+        .padding(.horizontal, classic ? 18 : 12)
+        .frame(width: layout.railWidth, height: 56)
+        .background { padGlass(classic ? 0 : 28) }
     }
 
     private func content(_ proxy: GeometryProxy) -> some View {
@@ -475,6 +655,8 @@ struct MusicPlayer: View {
             .shadow(color: .black.opacity(readyFilm == nil ? 0 : 0.20), radius: 4, y: 1)
             .contentTransition(.opacity)
             .animation(fade, value: remote.preview?.title ?? state.title)
+            PlaybackWave(meter: remote.meter, playing: playing && active && !busy)
+                .padding(.leading, 6)
             Button { remote.send("favourite", from: state) } label: {
                 Group {
                     if remote.writing == "favourite" { ProgressView().controlSize(.small) }
@@ -918,12 +1100,34 @@ private struct MusicSlider: View {
     let remote: Remote
     let state: Snapshot
     let volume: Bool
+    var compact = false
     var showDetails: (() -> Void)? = nil
     @GestureState private var translation: CGFloat?
     @State private var original: Snapshot?
     @State private var scrub: PlayerScrub?
     @Environment(\.accessibilityReduceMotion) private var reduce
     @Environment(\.layoutDirection) private var direction
+
+    private var songName: String {
+        remote.preview?.title ?? (state.title.isEmpty ? "Nothing playing" : state.title)
+    }
+    private var byline: String {
+        if let artist = remote.preview?.artist { return artist }
+        return [state.artist, state.album].filter { !$0.isEmpty }.joined(separator: " – ")
+    }
+
+    private func caption(_ sample: Double, dragging: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 1) {
+            PlayerLabel(value: songName, animate: !reduce && state.state == .playing)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(.white)
+            Text(verbatim: dragging ? clock(sample) + " / " + clock(state.duration) : byline)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(.white.opacity(0.75)).lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.top, 2)
+    }
 
     private var quality: String? {
         guard !volume, !remote.offline, !remote.changingTrack, remote.preview == nil else { return nil }
@@ -948,11 +1152,14 @@ private struct MusicSlider: View {
                         Rectangle().fill(.white.opacity(dragging ? 1 : 0.66))
                             .frame(width: width * CGFloat(sample / upper))
                     }
-                    .frame(height: dragging ? 14 : 7)
+                    .frame(height: compact ? (dragging ? 5 : 3) : (dragging ? 14 : 7))
                     .clipShape(Capsule())
                     .animation(reduce ? nil : .snappy(duration: 0.2), value: dragging)
-                    .frame(width: width, height: volume ? 44 : 21)
-                    if !volume {
+                    .frame(width: width, height: compact ? 42 : (volume ? 44 : 21),
+                           alignment: compact ? .bottom : .center)
+                    if compact {
+                        caption(sample, dragging: dragging)
+                    } else if !volume {
                         HStack {
                             Text(clock(sample))
                             Spacer()
@@ -960,7 +1167,7 @@ private struct MusicSlider: View {
                         }
                         .frame(width: width, height: 18)
                         .overlay {
-                            if remote.changingTrack { TransitionWave() }
+                            if remote.changingTrack { ProgressView().controlSize(.small) }
                         }
                         .offset(y: 23)
                     }
@@ -977,7 +1184,7 @@ private struct MusicSlider: View {
             .foregroundStyle(.white.opacity(0.70))
             .font(.caption.weight(.medium)).monospacedDigit()
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel(volume ? "Cider volume" : "Seek")
+            .accessibilityLabel(compact ? songName + ", " + byline + ", Seek" : (volume ? "Cider volume" : "Seek"))
             .accessibilityValue(volume ? "\(Int(current)) percent" : clock(current))
             .accessibilityAdjustableAction { step in
                 let delta: Double = volume ? 1 : 5
@@ -1049,11 +1256,6 @@ private struct MusicSlider: View {
     }
 }
 
-enum PadStyle: String, CaseIterable, Hashable {
-    case solarium = "Solarium", sonoma = "Sonoma", spectrum = "Spectrum Deck"
-    case minimal = "Minimal", one = "One", classic = "One Classic"
-}
-
 struct PadStylePicker: View {
     @Binding var selection: PadStyle
     var label = "Immersive style"
@@ -1066,36 +1268,156 @@ struct PadStylePicker: View {
     }
 }
 
-// Plot actual peak history, not synthetic frequency bands.
-private struct PadLevels: View {
-    let meter: MusicEnvelope
-    let running: Bool
-    let wave: Bool
-    @State private var samples = Array(repeating: 0.0, count: 96)
+// The bridge sends a single peak envelope. Each column advances through that
+// history, with a slower white peak marker above the cyan tiles.
+private struct PadSpectrum: View {
+    let remote: Remote
+    let playing: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduce
+    @Environment(\.scenePhase) private var scene
+    @State private var deck = Deck()
+
     var body: some View {
+        let moving = playing && !reduce && scene == .active
+        let frame = deck
         Canvas { context, size in
-            let step = size.width / CGFloat(samples.count)
-            var path = Path()
-            for (i, sample) in samples.enumerated() {
-                let x = CGFloat(i) * step
-                let height = size.height * (0.015 + 0.44 * CGFloat(sample))
-                if wave {
-                    let point = CGPoint(x: x, y: size.height * 0.68 + sin(CGFloat(i) * 0.13) * (36 + height * 0.35))
-                    if i == 0 { path.move(to: point) } else { path.addLine(to: point) }
-                } else {
-                    path.addRoundedRect(in: CGRect(x: x, y: size.height - height, width: step * 0.64, height: height),
-                                        cornerSize: CGSize(width: 4, height: 4))
+            frame.draw(in: &context, size: size)
+        }
+        .task(id: moving) {
+            guard moving else { return }
+            while !Task.isCancelled {
+                let sample = remote.meter.strength(at: ProcessInfo.processInfo.systemUptime)
+                deck.insert(CGFloat(sample))
+                do { try await Task.sleep(for: .milliseconds(42)) } catch { return }
+            }
+        }
+        .allowsHitTesting(false).accessibilityHidden(true)
+    }
+
+    private struct Deck {
+        static let columns = 32
+        static let rows = 29
+        var samples = Array(repeating: CGFloat.zero, count: Deck.columns)
+        var peaks = Array(repeating: CGFloat.zero, count: Deck.columns)
+
+        mutating func insert(_ sample: CGFloat) {
+            samples.removeLast()
+            samples.insert(sample, at: 0)
+            for index in samples.indices {
+                peaks[index] = max(height(index), peaks[index] - 0.62)
+            }
+        }
+
+        private func height(_ index: Int) -> CGFloat {
+            let x = CGFloat(index) / CGFloat(Self.columns - 1) - 0.24
+            let slope: CGFloat = 0.065 + 0.935 * exp(-8 * x * x)
+            return sqrt(min(1, samples[index] * 1.55)) * slope * CGFloat(Self.rows)
+        }
+
+        func draw(in context: inout GraphicsContext, size: CGSize) {
+            guard size.width > 0, size.height > 0 else { return }
+            let h = size.height
+            let span = min(h, size.width / 0.89)
+            let centre = size.width / 2
+            let sky = Color(red: 0.16, green: 0.91, blue: 1)
+            var horizon = Path()
+            let distances: [CGFloat] = [0.12, 0.13, 0.145, 0.166, 0.205, 0.265, 0.35]
+            for distance in distances {
+                horizon.move(to: CGPoint(x: 0, y: h * distance))
+                horizon.addLine(to: CGPoint(x: size.width, y: h * distance))
+            }
+            for i in -9...9 {
+                horizon.move(to: CGPoint(x: centre + CGFloat(i) * span * 0.066, y: h * 0.12))
+                horizon.addLine(to: CGPoint(x: centre + CGFloat(i) * span * 0.4, y: h * 0.35))
+            }
+            context.stroke(horizon, with: .linearGradient(
+                Gradient(colors: [sky.opacity(0.44), sky.opacity(0)]),
+                startPoint: CGPoint(x: centre, y: h * 0.12), endPoint: CGPoint(x: centre, y: h * 0.36)
+            ), lineWidth: max(0.5, h / 1300))
+
+            var dark = Path(), lit = Path(), markers = Path()
+            let levels = samples.indices.map { Int(height($0).rounded()) }
+            // A row fans out and gains height as it approaches the viewer.
+            // Negative rows continue the same surface into the reflection.
+            func edge(_ row: CGFloat) -> (y: CGFloat, pitch: CGFloat) {
+                let t = row / CGFloat(Self.rows)
+                let y = 0.619 - 0.665 * t + 0.095 * t * t
+                let squared = y * y
+                let half = 0.166 + 0.08 * y + squared * (0.175 + 0.25 * squared)
+                return (y * h, half * span * 2 / CGFloat(Self.columns))
+            }
+            for row in -14..<Self.rows {
+                let near = edge(CGFloat(row) + 0.07)
+                let far = edge(CGFloat(row) + 0.93)
+                let band = row < 0 ? -row - 1 : row
+                for column in samples.indices {
+                    let x = CGFloat(column - Self.columns / 2)
+                    func tile(_ path: inout Path) {
+                        path.move(to: CGPoint(x: centre + (x + 0.07) * near.pitch, y: near.y))
+                        path.addLine(to: CGPoint(x: centre + (x + 0.07) * far.pitch, y: far.y))
+                        path.addLine(to: CGPoint(x: centre + (x + 0.93) * far.pitch, y: far.y))
+                        path.addLine(to: CGPoint(x: centre + (x + 0.93) * near.pitch, y: near.y))
+                        path.closeSubpath()
+                    }
+                    if band < levels[column] {
+                        tile(&lit)
+                    } else if band > levels[column] && band == Int(peaks[column]) - 1 {
+                        tile(&markers)
+                    } else {
+                        tile(&dark)
+                    }
                 }
             }
-            if wave { context.stroke(path, with: .color(.white.opacity(0.24)), lineWidth: 3) }
-            else { context.fill(path, with: .color(.white.opacity(0.30))) }
+            func reflected(_ color: Color) -> GraphicsContext.Shading {
+                .linearGradient(Gradient(stops: [
+                    .init(color: color, location: 0),
+                    .init(color: color.opacity(0.32), location: 0.01),
+                    .init(color: color.opacity(0), location: 1)
+                ]), startPoint: CGPoint(x: centre, y: h * 0.619), endPoint: CGPoint(x: centre, y: h * 0.94))
+            }
+            context.fill(dark, with: reflected(.black.opacity(0.52)))
+            context.fill(lit, with: reflected(sky))
+            context.fill(markers, with: reflected(.white))
+
+            let sun = CGPoint(x: centre, y: h * 0.099)
+            let radius = min(h, span) * 0.106
+            let disc = CGRect(x: sun.x - radius, y: sun.y - radius, width: radius * 2, height: radius * 2)
+            context.blendMode = .screen
+            context.fill(Path(ellipseIn: disc), with: .radialGradient(Gradient(stops: [
+                .init(color: sky, location: 0), .init(color: sky.opacity(0.87), location: 0.42),
+                .init(color: sky.opacity(0.24), location: 0.55), .init(color: sky.opacity(0), location: 1)
+            ]), center: sun, startRadius: 0, endRadius: radius))
         }
-        .task(id: running) {
-            guard running else { return }
-            while !Task.isCancelled {
-                samples.removeFirst()
-                samples.append(meter.strength(at: ProcessInfo.processInfo.systemUptime))
-                do { try await Task.sleep(for: .milliseconds(50)) } catch { return }
+    }
+}
+
+private struct PadWaves: View {
+    let playing: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduce
+    @Environment(\.scenePhase) private var scene
+
+    var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 24, paused: reduce || !playing || scene != .active)) { tick in
+            let t = reduce ? 0 : CGFloat(tick.date.timeIntervalSinceReferenceDate * 0.27)
+            Canvas { context, size in
+                let h = size.height
+                let w = size.width
+                let colors: [Color] = [.cyan, .blue, .indigo, .cyan, .blue]
+                for (line, color) in colors.enumerated() {
+                    let i = CGFloat(line)
+                    let phase = t + i * 1.18 + sin(t * 0.42 + i)
+                    var path = Path()
+                    for step in 0...120 {
+                        let u = CGFloat(step) / 120
+                        let height = 0.6 + 0.18 * sin(u * (4.3 + 0.26 * i) + phase)
+                        let point = CGPoint(x: w * u, y: h * height)
+                        if step == 0 { path.move(to: point) } else { path.addLine(to: point) }
+                    }
+                    context.stroke(path, with: .linearGradient(
+                        Gradient(colors: [color.opacity(0.12), color.opacity(0.39), color.opacity(0.15)]),
+                        startPoint: .zero, endPoint: CGPoint(x: w, y: 0)
+                    ), lineWidth: max(0.6, h / 920))
+                }
             }
         }
         .allowsHitTesting(false).accessibilityHidden(true)

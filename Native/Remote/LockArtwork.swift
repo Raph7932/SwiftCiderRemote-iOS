@@ -2,16 +2,29 @@ import AVFoundation
 import MediaPlayer
 import UIKit
 
-// A single temporary official video. Keep the file alive until iOS no
-// longer has the associated artwork in the Now Playing dictionary.
+// Retain one local file per published variant for its lifetime in Now Playing.
 final class LockArtwork {
-    let key: String
+    @MainActor static var supportedShapes: Set<ArtworkPlaylist.Shape> {
+        let keys = MPNowPlayingInfoCenter.supportedAnimatedArtworkKeys
+        var shapes: Set<ArtworkPlaylist.Shape> = []
+        if keys.contains(MPNowPlayingInfoProperty1x1AnimatedArtwork) { shapes.insert(.square) }
+        if keys.contains(MPNowPlayingInfoProperty3x4AnimatedArtwork) { shapes.insert(.tall) }
+        return shapes
+    }
+
+    let shape: ArtworkPlaylist.Shape
+    var key: String {
+        switch shape {
+        case .square: MPNowPlayingInfoProperty1x1AnimatedArtwork
+        case .tall: MPNowPlayingInfoProperty3x4AnimatedArtwork
+        }
+    }
     let value: MPMediaItemAnimatedArtwork
     private let file: URL
 
-    private init(file: URL, preview: UIImage, key: String) {
+    private init(file: URL, preview: UIImage, shape: ArtworkPlaylist.Shape) {
         self.file = file
-        self.key = key
+        self.shape = shape
         value = MPMediaItemAnimatedArtwork(
             artworkID: UUID().uuidString,
             previewImageRequestHandler: { _, complete in complete(preview) },
@@ -25,7 +38,7 @@ final class LockArtwork {
         case playlist, download, format, unsupported
     }
 
-    static func load(_ source: URL, tall: Bool, square: Bool) async throws -> LockArtwork {
+    static func load(_ request: ArtworkPlaylist.Request) async throws -> LockArtwork {
         let config = URLSessionConfiguration.ephemeral
         config.httpCookieStorage = nil
         config.urlCredentialStorage = nil
@@ -43,7 +56,9 @@ final class LockArtwork {
             return bytes
         }
 
-        var url = source
+        var url = request.source
+        let tall = request.shapes.contains(.tall)
+        let square = request.shapes.contains(.square)
         for _ in 0..<2 where url.pathExtension.lowercased() == "m3u8" {
             let data = try await fetch(url, limit: 256_000)
             guard let text = String(data: data, encoding: .utf8),
@@ -68,14 +83,10 @@ final class LockArtwork {
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
         let frame = try await generator.image(at: .zero).image
-        let key: String
-        switch ArtworkPlaylist.shape(width: frame.width, height: frame.height) {
-        case .tall where tall: key = MPNowPlayingInfoProperty3x4AnimatedArtwork
-        case .square where square: key = MPNowPlayingInfoProperty1x1AnimatedArtwork
-        default: throw Failure.unsupported
-        }
+        guard let shape = ArtworkPlaylist.shape(width: frame.width, height: frame.height),
+              request.shapes.contains(shape) else { throw Failure.unsupported }
         try Task.checkCancellation()
         keep = true
-        return LockArtwork(file: file, preview: UIImage(cgImage: frame), key: key)
+        return LockArtwork(file: file, preview: UIImage(cgImage: frame), shape: shape)
     }
 }

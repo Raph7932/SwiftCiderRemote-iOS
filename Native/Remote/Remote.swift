@@ -56,6 +56,7 @@ final class Remote {
     private var offset: Int?
     private var dirty = false
     private var failures = 0
+    @ObservationIgnored private var tailscale = TailscaleLaunch()
     private var expires = ContinuousClock.now
     private var stream: Task<Void, Never>?
     private var refresh: Task<Void, Never>?
@@ -96,6 +97,43 @@ final class Remote {
             storageIssue = true
             notice = "Can’t read the saved PC. Unlock the phone and retry."
         }
+    }
+
+    func checkTailscaleOnOpen() {
+        guard active, paired, remembered, !connecting, !denied else { return }
+        tailscale.begin(at: ProcessInfo.processInfo.systemUptime)
+        let defaults = UserDefaults.standard
+        let last = defaults.object(forKey: TailscaleLaunch.lastRunKey) as? Date
+        if TailscaleLaunch.shouldConnectImmediately(
+            enabled: defaults.bool(forKey: TailscaleLaunch.enabledKey),
+            fallbackOnly: defaults.bool(forKey: TailscaleLaunch.fallbackKey),
+            secondsSinceRun: last.map { Date().timeIntervalSince($0) }
+        ) {
+            runTailscaleShortcut()
+        }
+    }
+
+    func runTailscaleShortcut() {
+        guard active, UIApplication.shared.applicationState == .active,
+              remembered, !connecting, writing == nil else { return }
+        tailscale.finish()
+        UserDefaults.standard.set(Date(), forKey: TailscaleLaunch.lastRunKey)
+        UIApplication.shared.open(TailscaleLaunch.shortcut, options: [:]) { [weak self] opened in
+            if !opened { self?.notice = "Couldn’t open Shortcuts. Check that it’s installed." }
+        }
+    }
+
+    private func tailscaleRetry(after error: Error) -> Bool {
+        guard active, remembered, !live, !denied, writing == nil else { return false }
+        let defaults = UserDefaults.standard
+        let last = defaults.object(forKey: TailscaleLaunch.lastRunKey) as? Date
+        let action = tailscale.failed((error as? URLError)?.code,
+                                      now: ProcessInfo.processInfo.systemUptime,
+                                      online: route != "Offline",
+                                      allowShortcut: defaults.bool(forKey: TailscaleLaunch.enabledKey),
+                                      secondsSinceRun: last.map { Date().timeIntervalSince($0) })
+        if action == .runShortcut { runTailscaleShortcut() }
+        return action == .retrySoon
     }
 
     func forget() {
@@ -144,6 +182,7 @@ final class Remote {
     }
 
     func disconnect(_ reason: String? = nil) {
+        tailscale.finish()
         systemPlayer.stop()
         pause()
         bridge?.close()
@@ -240,6 +279,7 @@ final class Remote {
                         self.clock.tick(point, now: ProcessInfo.processInfo.systemUptime)
                     }) { hint in
                         guard self.generation == id else { return }
+                        self.tailscale.finish()
                         retry = 0
                         self.eventID = hint.id
                         self.live = hint.online
@@ -349,6 +389,7 @@ final class Remote {
     }
 
     private func endSession() {
+        tailscale.finish()
         systemPlayer.stop("Access ended")
         if remembered {
             pause()
@@ -410,10 +451,12 @@ final class Remote {
         retryLyricsContext = nil
         refresh = Task {
             let start = ProcessInfo.processInfo.systemUptime
+            var waitingForVPN = false
             do {
                 let reading = try await link.playerSnapshot(previous: state, offset: page, event: eventID, waitForCover: !active && missingCoverReads < 2, retryLyrics: retryLyrics)
                 let fresh = reading.value
                 guard generation == id else { return }
+                tailscale.finish()
                 anchor = ProcessInfo.processInfo.systemUptime
                 lastReadMS = Int((anchor - start) * 1000)
                 clock.snapshot(fresh, now: anchor, roundTrip: anchor - start, workMS: reading.workMS,
@@ -463,6 +506,7 @@ final class Remote {
                 awaitingTrack = false
                 preview = nil
                 failures += 1
+                waitingForVPN = tailscaleRetry(after: error)
             }
             refresh = nil
             guard writing == nil else { return }
@@ -470,7 +514,7 @@ final class Remote {
             let playing = state?.state == .playing
             let poll = live ? (playing ? 7000 : 12000) : (playing ? 2500 : 4500)
             let recover = queueAttempts > 0 && queueAttempts <= 5 ? 450 : poll
-            let delay = offline ? backoff(failures) : (dirty ? 90 : recover)
+            let delay = waitingForVPN ? 700 : (offline ? backoff(failures) : (dirty ? 90 : recover))
             wake = Task {
                 try? await Task.sleep(for: .milliseconds(delay))
                 if !Task.isCancelled && generation == id { reload() }

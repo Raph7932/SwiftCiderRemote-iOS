@@ -63,6 +63,7 @@ struct Transport: View {
     let remote: Remote
     let state: Snapshot
     var primaryOnly = false
+    var compact = false
     @State private var ask: Snapshot?
     @State private var confirm = false
 
@@ -71,14 +72,15 @@ struct Transport: View {
             if !primaryOnly { control("shuffle", "shuffle", "Shuffle", 18, state.shuffle == true) }
             ForEach([-1, 0, 1], id: \.self) { direction in
                 PlaybackButton(remote: remote, state: state, direction: direction,
-                               size: (direction == 0 ? 35 : 30) + (primaryOnly ? 4 : 0))
+                               size: compact ? (direction == 0 ? 19 : 16) : (direction == 0 ? 35 : 30) + (primaryOnly ? 4 : 0),
+                               small: compact)
             }
             if !primaryOnly {
                 control("repeat", state.repeat == "one" ? "repeat.1" : "repeat",
                         "Repeat \(state.repeat ?? "unavailable")", 18, (state.repeat ?? "none") != "none")
             }
         }
-        .buttonStyle(TransportPress())
+        .buttonStyle(TransportPress(small: compact))
         .disabled(remote.writing != nil)
         .confirmationDialog("Changing shuffle may reorder the PC queue.", isPresented: $confirm,
                             titleVisibility: .visible) {
@@ -92,10 +94,10 @@ struct Transport: View {
             if action == "shuffle" { ask = state; confirm = true }
             else { remote.send(action, from: state) }
         } label: {
-            Image(systemName: icon).font(.system(size: primaryOnly ? size + 4 : size, weight: .medium))
+            Image(systemName: icon).font(.system(size: compact ? 14 : (primaryOnly ? size + 4 : size), weight: .medium))
                 .contentTransition(.symbolEffect(.replace))
                 .foregroundStyle(on ? Color.pink : Color.white)
-                .frame(minWidth: 44, maxWidth: .infinity, minHeight: 56).contentShape(Rectangle())
+                .frame(minWidth: 44, maxWidth: .infinity, minHeight: compact ? 44 : 56).contentShape(Rectangle())
         }
         .accessibilityLabel(name).disabled(state.tickets[action] == nil)
     }
@@ -320,6 +322,11 @@ struct MiniPlayer: View {
                             Text(verbatim: remote.preview == nil ? state.artist : "In Queue · Changing track")
                                 .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         }
+                    }
+                    if !compact && !covered && inlineOverride == nil && remote.preview == nil {
+                        Spacer(minLength: 0)
+                        PlaybackWave(meter: remote.meter, playing: state.state == .playing && !remote.offline,
+                                     width: 22, height: 16)
                     }
                 }.frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
                     .contentShape(Rectangle())
