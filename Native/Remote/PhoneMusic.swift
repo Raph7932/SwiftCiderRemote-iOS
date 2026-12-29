@@ -48,6 +48,19 @@ final class PhoneMusic {
         return present(info[key])
     }
 
+    static func watchLibrary(_ remote: Remote) async {
+        // Never prompt on launch or send the phone's library to the helper.
+        guard declared(), MPMediaLibrary.authorizationStatus() == .authorized else { return }
+        let library = MPMediaLibrary.default()
+        let changes = NotificationCenter.default.notifications(named: .MPMediaLibraryDidChange)
+        library.beginGeneratingLibraryChangeNotifications()
+        defer { library.endGeneratingLibraryChangeNotifications() }
+        for await _ in changes {
+            guard !Task.isCancelled else { return }
+            remote.libraryChanged()
+        }
+    }
+
     static func authorizedSong() async -> String? {
         let local = PhoneMusic()
         await local.begin(prompt: false)

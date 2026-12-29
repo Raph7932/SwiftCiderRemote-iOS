@@ -4,7 +4,7 @@ import CryptoKit
 extension LibraryItem {
     var storesCover: Bool {
         guard cover != nil else { return false }
-        return kind == .playlists || kind == .albums ||
+        return kind == .playlists || kind == .albums || slot != nil ||
             (kind == .songs && section == HomeShelf.tracks.rawValue)
     }
 

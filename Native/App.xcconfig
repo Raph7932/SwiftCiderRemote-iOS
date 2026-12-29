@@ -1,6 +1,6 @@
 PRODUCT_BUNDLE_IDENTIFIER = local.swiftcider.remote
 PRODUCT_NAME = SwiftCider
-MARKETING_VERSION = 0.18.5
+MARKETING_VERSION = 0.19.0
 CURRENT_PROJECT_VERSION = 1
 IPHONEOS_DEPLOYMENT_TARGET = 26.0
 SUPPORTED_PLATFORMS = iphoneos iphonesimulator
@@ -10,7 +10,7 @@ SWIFT_VERSION = 5.0
 CODE_SIGN_STYLE = Automatic
 GENERATE_INFOPLIST_FILE = YES
 INFOPLIST_KEY_CFBundleDisplayName = Swift Cider
-INFOPLIST_KEY_NSAppleMusicUsageDescription = Check your song and position, pause Apple Music to continue on Cider, or play the Cider song next in Apple Music when you choose.
+INFOPLIST_KEY_NSAppleMusicUsageDescription = Refresh your library when Music changes, check your song and position, and transfer playback between Apple Music and Cider when you choose.
 INFOPLIST_KEY_NSCameraUsageDescription = Scan the single-use pairing code displayed by your PC.
 INFOPLIST_KEY_NSLocalNetworkUsageDescription = Connect to your private Cider bridge over Tailscale.
 INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES

@@ -76,6 +76,10 @@ final class Remote {
     }
 
     var remembered: Bool { bridge?.saved != nil }
+    // Only local display data can be used before the first live snapshot.
+    var previewLink: Bridge? { paired && remembered && !denied ? bridge : nil }
+    private(set) var libraryRevision = 0
+    func libraryChanged() { libraryRevision &+= 1 }
     private(set) var storageIssue = false
     private(set) var denied = false
 
@@ -693,6 +697,7 @@ final class Remote {
                 let reply = try await link.send(Command(action: action, ticket: ticket, value: value))
                 if id == generation {
                     notice = reply.message
+                    if action == "favourite" { libraryChanged() }
                     if starting {
                         resetClock = true
                         if reply.result == "started" {

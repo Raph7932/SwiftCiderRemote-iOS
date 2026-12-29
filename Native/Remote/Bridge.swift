@@ -16,7 +16,10 @@ enum PCKeychain {
     private static func discardCovers() {
         guard let raw = UserDefaults.standard.string(forKey: scopeKey), let id = UUID(uuidString: raw) else { return }
         UserDefaults.standard.removeObject(forKey: scopeKey)
-        Task { await LibraryCoverCache.shared.clear(id) }
+        Task {
+            await LibraryPageCache.shared.clear(id)
+            await LibraryCoverCache.shared.clear(id)
+        }
     }
 
     private static var query: [String: Any] {
@@ -281,7 +284,7 @@ final class Bridge {
 
     // Limited to this paired connection. Coalesce warm-up and visible requests.
     private var pages: [LibraryQuery: (time: TimeInterval, page: LibraryPage)] = [:]
-    private var pendingPages: [LibraryQuery: (id: UUID, task: Task<LibraryPage, Error>)] = [:]
+    private var pendingPages: [LibraryQuery: (id: UUID, refresh: Bool, task: Task<LibraryPage, Error>)] = [:]
     let libraryImages: NSCache<NSString, UIImage> = {
         let images = NSCache<NSString, UIImage>()
         images.countLimit = 160
@@ -294,16 +297,21 @@ final class Bridge {
         libraryImages.setObject(image, forKey: key as NSString, cost: cost)
     }
 
+    func preview(_ query: LibraryQuery) async -> LibraryPage? {
+        guard let coverScope else { return nil }
+        return await LibraryPageCache.shared.read(query, scope: coverScope)
+    }
+
     func library(_ query: LibraryQuery, refresh: Bool = false) async throws -> LibraryPage {
+        if let job = pendingPages[query], !refresh || job.refresh { return try await job.task.value }
         if !refresh {
             if let hit = pages[query], ProcessInfo.processInfo.systemUptime - hit.time < 45 { return hit.page }
-            if let job = pendingPages[query] { return try await job.task.value }
         }
         var request = query
         request.refresh = refresh
         let id = UUID()
         let task = Task { try await fetchLibrary(request) }
-        pendingPages[query] = (id, task)
+        pendingPages[query] = (id, refresh, task)
         defer { if pendingPages[query]?.id == id { pendingPages[query] = nil } }
         let page = try await task.value
         if pendingPages[query]?.id == id && page.accepts(query) {
@@ -311,6 +319,9 @@ final class Bridge {
                 pages.removeValue(forKey: oldest.key)
             }
             pages[query] = (ProcessInfo.processInfo.systemUptime, page)
+            if query.snapshotKey != nil, let scope = coverScope {
+                Task { await LibraryPageCache.shared.store(page, for: query, scope: scope) }
+            }
         }
         return page
     }

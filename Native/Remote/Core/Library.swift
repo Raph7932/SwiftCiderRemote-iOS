@@ -30,12 +30,12 @@ enum LibraryCategory: String, CaseIterable, Codable {
     }
 }
 
-struct LibraryItem: Decodable, Identifiable, Hashable {
-    let id: String
+struct LibraryItem: Codable, Identifiable, Hashable {
+    var id: String
     let kind: LibraryCategory
     let title, artist, album: String
     let count: Int?
-    let cover: String?
+    var cover: String?
     let available: Bool
     var imageKey: String?
     var coverCacheKey: String { imageKey ?? id }
@@ -49,6 +49,15 @@ struct LibraryItem: Decodable, Identifiable, Hashable {
     var tint: String?
     var section: String?
     var heading: String?
+
+    // Keep cells mounted when a live read replaces preview IDs or renews
+    // action handles. Repeated recordings in a list still have unique slots.
+    var slot: Int?
+    var displayID: String {
+        guard let slot else { return id }
+        return "\(slot)|\(section ?? "")|\(kind.rawValue)|\(title)|\(artist)"
+    }
+    var isPreview: Bool { id.hasPrefix("preview-") }
 
     // The service ranks each type separately. Promote exact titles, then
     // interleave by position within each type, preferring title prefixes on ties.
@@ -141,12 +150,21 @@ struct LibraryQuery: Encodable, Hashable {
     }
 }
 
-struct LibraryPage: Decodable {
+extension LibraryQuery {
+    var snapshotKey: String? {
+        guard parent == nil, term.isEmpty, offset == 0, !top, genre == 0 else { return nil }
+        if source == .home && kind == .songs { return "home" }
+        guard source == .library, kind != .all else { return nil }
+        return kind.rawValue
+    }
+}
+
+struct LibraryPage: Codable {
     let items: [LibraryItem]?
     let error: String?
     let total, next: Int?
 
-    func accepts(_ query: LibraryQuery) -> Bool {
+    func accepts(_ query: LibraryQuery, preview: Bool = false) -> Bool {
         if query.source == .new {
             guard query.kind == .songs, query.offset == 0, query.parent == nil, query.term.isEmpty,
                   !query.top, query.genre == 0, next == nil, let items else { return false }
@@ -171,11 +189,82 @@ struct LibraryPage: Decodable {
         let limit = query.kind == .playlists && query.parent == nil && query.term.isEmpty ? 100 : 40
         guard let items, items.count <= limit, error == nil else { return false }
         if let next, !(next > query.offset && next <= query.offset + limit) { return false }
-        return Set(items.map(\.id)).count == items.count && items.allSatisfy { row in
-            row.id.utf8.count == 48 && row.id.allSatisfy(\.isHexDigit) &&
+        return Set(items.map(\.id)).count == items.count && items.enumerated().allSatisfy { index, row in
+            (preview ? (row.id == "preview-\(index)" && row.slot == index) :
+                (row.id.utf8.count == 48 && row.id.allSatisfy(\.isHexDigit))) &&
                 (row.cover == nil || row.cover == row.id) &&
                 (row.imageKey.map { row.cover != nil && $0.utf8.count == 48 && $0.allSatisfy(\.isHexDigit) } ?? true)
         }
+    }
+
+    func displayItems(offset: Int = 0, preview: Bool = false) -> [LibraryItem] {
+        (items ?? []).enumerated().map { index, item in
+            var row = item
+            row.slot = offset + index
+            if preview {
+                row.id = "preview-\(index)"
+                row.cover = item.cover == nil ? nil : row.id
+            }
+            return row
+        }
+    }
+}
+
+// Six fixed slots per saved pairing. No searches, action handles, playback
+// state, collection contents or pagination cursors ever enter these files.
+actor LibraryPageCache {
+    static let shared = LibraryPageCache(root: URL.cachesDirectory.appendingPathComponent("LibraryPages-v1"))
+    private let root: URL
+    private let limit = 512 * 1024
+    private let files = FileManager.default
+    private var retired = Set<UUID>()
+
+    init(root: URL) { self.root = root }
+
+    private func folder(_ scope: UUID) -> URL {
+        root.appendingPathComponent(scope.uuidString, isDirectory: true)
+    }
+
+    func clear(_ scope: UUID) {
+        retired.insert(scope)
+        try? files.removeItem(at: folder(scope))
+    }
+
+    func store(_ page: LibraryPage, for query: LibraryQuery, scope: UUID) {
+        guard let key = query.snapshotKey, !retired.contains(scope), page.accepts(query) else { return }
+        let dir = folder(scope)
+        let url = dir.appendingPathComponent(key)
+        let snapshot = LibraryPage(items: page.displayItems(preview: true), error: nil, total: page.total, next: nil)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        do {
+            let data = try encoder.encode(snapshot)
+            guard data.count <= limit else { try? files.removeItem(at: url); return }
+            try files.createDirectory(at: dir, withIntermediateDirectories: true)
+            if let info = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
+               info.fileSize == data.count, let date = info.contentModificationDate,
+               Date().timeIntervalSince(date) < 86400, (try? Data(contentsOf: url)) == data { return }
+            var options: Data.WritingOptions = .atomic
+            #if os(iOS)
+            options.insert(.completeFileProtection)
+            #endif
+            try data.write(to: url, options: options)
+        } catch { /* Storage pressure must not interrupt a live response. */ }
+    }
+
+    func read(_ query: LibraryQuery, scope: UUID, now: Date = Date()) -> LibraryPage? {
+        guard let key = query.snapshotKey, !retired.contains(scope) else { return nil }
+        let url = folder(scope).appendingPathComponent(key)
+        guard let info = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
+              let date = info.contentModificationDate, let size = info.fileSize else { return nil }
+        guard (1...limit).contains(size), now.timeIntervalSince(date) < 7 * 86400,
+              let bytes = try? Data(contentsOf: url),
+              let page = try? JSONDecoder().decode(LibraryPage.self, from: bytes),
+              page.next == nil, page.accepts(query, preview: true) else {
+            try? files.removeItem(at: url)
+            return nil
+        }
+        return page
     }
 }
 
@@ -190,7 +279,7 @@ struct LibraryCoverBatch {
         var first = [String: String]()
         var groups = [String: [LibraryItem]]()
         for row in visible {
-            guard let id = row.cover, id == row.id else { continue }
+            guard !row.isPreview, let id = row.cover, id == row.id else { continue }
             if first[row.coverCacheKey] == nil {
                 first[row.coverCacheKey] = id
                 ids.append(id)

@@ -7,6 +7,85 @@ final class ProtocolTests: XCTestCase {
     let claim = String(repeating: "a", count: 64)
     let origin = "https://desktop.example.ts.net:51040"
 
+    func testHomeAndLibrarySnapshotsAreDisplayOnlyAndStableAcrossRelaunch() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let scope = UUID()
+        let cache = LibraryPageCache(root: root)
+        let handle = String(repeating: "b", count: 48)
+        let art = String(repeating: "a", count: 48)
+        var queries = [LibraryQuery(.songs, collection: nil, search: "", source: .home)]
+        queries += [LibraryCategory.recent, .playlists, .artists, .albums, .songs].map {
+            LibraryQuery($0, collection: nil, search: "")
+        }
+        XCTAssertEqual(Set(queries.compactMap(\.snapshotKey)).count, 6)
+        for query in queries {
+            let home = query.source == .home
+            let row = CiderProtocol.LibraryItem(id: handle, kind: query.kind == .recent ? .albums : query.kind,
+                title: "Sample", artist: "Artist", album: "", count: nil, cover: handle, available: true,
+                imageKey: art, catalogue: home, section: home ? "tracks" : nil, heading: home ? "Recently Played" : nil)
+            let live = LibraryPage(items: [row], error: nil, total: home ? 1 : 8, next: home ? nil : 1)
+            await cache.store(live, for: query, scope: scope)
+            let reopened = LibraryPageCache(root: root)
+            let hit = await reopened.read(query, scope: scope)
+            let preview = try XCTUnwrap(hit)
+            let rows = try XCTUnwrap(preview.items)
+            XCTAssertNil(preview.next)
+            XCTAssertEqual(preview.total, live.total)
+            XCTAssertFalse(preview.accepts(query))
+            XCTAssertTrue(preview.accepts(query, preview: true))
+            XCTAssertTrue(LibraryCoverBatch(rows).ids.isEmpty)
+            XCTAssertEqual(rows.map(\.displayID), live.displayItems().map(\.displayID))
+            XCTAssertNotNil(rows.first?.diskImageID)
+            XCTAssertEqual(rows.first?.diskImageID, live.displayItems().first?.diskImageID)
+            let file = root.appendingPathComponent(scope.uuidString).appendingPathComponent(try XCTUnwrap(query.snapshotKey))
+            XCTAssertFalse(try String(contentsOf: file, encoding: .utf8).contains(handle))
+            let wrongPC = await reopened.read(query, scope: UUID())
+            XCTAssertNil(wrongPC)
+        }
+    }
+
+    func testSnapshotsExcludeSearchDetailsAndContinuationPages() {
+        let collection = CiderProtocol.LibraryItem(id: "fake", kind: .playlists, title: "", artist: "",
+            album: "", count: nil, cover: nil, available: true)
+        XCTAssertNil(LibraryQuery(.songs, collection: collection, search: "").snapshotKey)
+        XCTAssertNil(LibraryQuery(.albums, collection: nil, search: "private").snapshotKey)
+        XCTAssertNil(LibraryQuery(.songs, collection: nil, search: "", offset: 40).snapshotKey)
+        for source in [MusicSource.new, .featured, .catalogue] {
+            XCTAssertNil(LibraryQuery(.songs, collection: nil, search: "", source: source).snapshotKey)
+        }
+    }
+
+    func testPageCacheSurvivesFailureAndHandlesRemovalExpiryCorruptionAndForget() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let scope = UUID()
+        let cache = LibraryPageCache(root: root)
+        let query = LibraryQuery(.albums, collection: nil, search: "")
+        let album = CiderProtocol.LibraryItem(id: String(repeating: "c", count: 48), kind: .albums,
+            title: "Example", artist: "", album: "", count: 3, cover: nil, available: true)
+        let live = LibraryPage(items: [album], error: nil, total: 1, next: nil)
+        let error = LibraryPage(items: nil, error: "offline", total: nil, next: nil)
+        await cache.store(live, for: query, scope: scope)
+        await cache.store(error, for: query, scope: scope)
+        let saved = await cache.read(query, scope: scope)
+        XCTAssertEqual(saved?.items?.first?.title, "Example")
+        await cache.store(LibraryPage(items: [], error: nil, total: 0, next: nil), for: query, scope: scope)
+        let empty = await cache.read(query, scope: scope)
+        XCTAssertEqual(empty?.items?.count, 0)
+        let old = await cache.read(query, scope: scope, now: Date().addingTimeInterval(8 * 86400))
+        XCTAssertNil(old)
+        await cache.store(live, for: query, scope: scope)
+        let file = root.appendingPathComponent(scope.uuidString).appendingPathComponent("albums")
+        try Data([1,2,3]).write(to: file)
+        let invalid = await cache.read(query, scope: scope)
+        XCTAssertNil(invalid)
+        await cache.store(live, for: query, scope: scope)
+        await cache.clear(scope)
+        await cache.store(live, for: query, scope: scope)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
+    }
+
     func testPlaylistThumbnailsSurviveRelaunchAndRespectRevisionsAndPairing() async throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }

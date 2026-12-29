@@ -50,10 +50,12 @@ struct LibraryScreen: View {
             .navigationTitle(page == .home ? "Home" : page == .new ? "New" : searchMode ? "Search" : "Library")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("Cider", systemImage: "desktopcomputer", action: connection)
+                    Button(remote.offline ? "Reconnecting" : "Cider",
+                           systemImage: remote.offline ? "wifi.slash" : "desktopcomputer", action: connection)
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Sound settings", systemImage: "slider.horizontal.3", action: sound)
+                        .disabled(remote.pairedLink == nil)
                 }
             }
             .navigationDestination(for: LibraryRoute.self) { route in
@@ -256,6 +258,10 @@ private struct LibraryResults: View {
     @State private var revision = UUID()
     @State private var refreshing = false
     @State private var footerVisible = false
+    @State private var atTop = true
+    @State private var paginated = false
+    @State private var showingPreview = false
+    @State private var seenChange: Int?
     @Environment(\.accessibilityReduceMotion) private var reduce
 
     private var libraryRoot: Bool { query.kind == .recent }
@@ -273,21 +279,31 @@ private struct LibraryResults: View {
     }
 
     private func canSend(_ action: String) -> Bool {
-        !remote.offline && !remote.changingTrack && remote.writing == nil && remote.state?.tickets[action] != nil
+        !showingPreview && remote.pairedLink != nil && !remote.changingTrack &&
+            remote.writing == nil && remote.state?.tickets[action] != nil
     }
     private var order: PlaylistSort { PlaylistSort(rawValue: sort) ?? .used }
     private var displayed: [LibraryItem] {
         playlists ? remote.playlistUsage.sorted(rows, by: order) : rows
     }
+    private var syncsLibrary: Bool {
+        home || (query.source == .library && query.term.isEmpty)
+    }
+    private var syncKey: Int? {
+        guard syncsLibrary, visible, remote.pairedLink != nil, !paginated || atTop else { return nil }
+        return remote.libraryRevision
+    }
     private var automaticOffset: Int? {
-        guard visible, !refreshing, !retrying, !remote.offline, failure == nil, let next else { return nil }
+        guard visible, !refreshing, !retrying, remote.pairedLink != nil, failure == nil, let next else { return nil }
+        if next == 0 && syncsLibrary { return nil }
         if next == 0 || footerVisible { return next }
-        if !playlists && rows.suffix(grid ? 6 : 7).contains(where: { visibleIDs.contains($0.id) }) { return next }
+        if !playlists && rows.suffix(grid ? 6 : 7).contains(where: { visibleIDs.contains($0.displayID) }) { return next }
         return nil
     }
     private var covers: [String] {
-        guard visible, !remote.offline else { return [] }
-        var ids = visibleIDs
+        guard visible, showingPreview || remote.pairedLink != nil else { return [] }
+        let visibleSet = Set(visibleIDs)
+        var ids = rows.compactMap { visibleSet.contains($0.displayID) ? $0.id : nil }
         if let cover = collection?.cover { ids.insert(cover, at: 0) }
         return ids
     }
@@ -310,8 +326,8 @@ private struct LibraryResults: View {
                     shelves
                 } else {
                     LazyVGrid(columns: columns, spacing: grid ? 19 : 0) {
-                        ForEach(displayed) { row in
-                            entry(row).id(row.id)
+                        ForEach(displayed, id: \.displayID) { row in
+                            entry(row).id(row.displayID)
                         }
                     }
                     .scrollTargetLayout()
@@ -322,12 +338,20 @@ private struct LibraryResults: View {
             .padding(.bottom, 12)
         }
         .scrollDismissesKeyboard(.interactively)
+        .onScrollGeometryChange(for: Bool.self) { geometry in
+            geometry.contentOffset.y + geometry.contentInsets.top < 48
+        } action: { _, value in atTop = value }
         .onScrollTargetVisibilityChange(idType: String.self, threshold: 0.03) { ids in
             guard !featured && !home && !discovery else { return }
             if Set(visibleIDs) != Set(ids) { visibleIDs = ids }
         }
+        .task(id: visible) { await restorePreview() }
+        .task(id: syncKey) {
+            guard let key = syncKey else { return }
+            await synchronize(key)
+        }
         .task(id: visible && !remote.offline) {
-            guard home || discovery, visible, !remote.offline, let lastHomeLoad, !refreshing, !retrying,
+            guard discovery, visible, !remote.offline, let lastHomeLoad, !refreshing, !retrying,
                   ProcessInfo.processInfo.systemUptime - lastHomeLoad > 60 else { return }
             await load(0, version: revision, refresh: true)
         }
@@ -341,7 +365,7 @@ private struct LibraryResults: View {
             await load(failure.offset, version: revision, refresh: true)
         }
         .refreshable {
-            guard !retrying, !refreshing else { return }
+            guard remote.pairedLink != nil, !retrying, !refreshing else { return }
             refreshing = true
             revision = UUID()
             failure = nil
@@ -418,7 +442,7 @@ private struct LibraryResults: View {
             LazyHStack(alignment: .top, spacing: 16) {
                 ForEach(Array(stride(from: 0, to: items.count, by: 3)), id: \.self) { start in
                     VStack(spacing: 0) {
-                        ForEach(items.dropFirst(start).prefix(3)) { row in
+                        ForEach(items.dropFirst(start).prefix(3), id: \.displayID) { row in
                             entry(row).onScrollVisibilityChange(threshold: 0.04) { track(row, visible: $0) }
                         }
                     }
@@ -495,8 +519,8 @@ private struct LibraryResults: View {
     private func track(_ row: LibraryItem, visible: Bool) {
         guard row.cover != nil else { return }
         if visible {
-            if !visibleIDs.contains(row.id) { visibleIDs.append(row.id) }
-        } else { visibleIDs.removeAll { $0 == row.id } }
+            if !visibleIDs.contains(row.displayID) { visibleIDs.append(row.displayID) }
+        } else { visibleIDs.removeAll { $0 == row.displayID } }
     }
 
     @ViewBuilder private func shelfTitle(_ kind: LibraryCategory) -> some View {
@@ -511,7 +535,7 @@ private struct LibraryResults: View {
         if !home && !discovery { shelfTitle(kind) }
         ScrollView(.horizontal) {
             LazyHStack(alignment: .top, spacing: 14) {
-                ForEach(items) { row in
+                ForEach(items, id: \.displayID) { row in
                     NavigationLink(value: LibraryRoute.collection(row, zoom)) {
                         VStack(alignment: kind == .artists ? .center : .leading, spacing: 7) {
                             artwork(row, large: true)
@@ -531,6 +555,7 @@ private struct LibraryResults: View {
                         return kind == .artists ? min(124, width * 0.29) : min(wide ? 296 : 192, width * (wide ? 0.73 : 0.44))
                     }
                     .contextMenu { actions(row) }
+                    .disabled(row.isPreview || remote.pairedLink == nil)
                     .onScrollVisibilityChange(threshold: 0.04) { track(row, visible: $0) }
                     .scrollTransition(.interactive, axis: .horizontal) { [reduce] content, phase in
                         content.scaleEffect(phase.isIdentity || reduce ? 1 : 0.955)
@@ -612,7 +637,7 @@ private struct LibraryResults: View {
     }
 
     private func start(_ row: LibraryItem?, shuffle: Bool = false) {
-        guard let state = remote.state else { return }
+        guard row?.isPreview != true, !showingPreview, let state = remote.state else { return }
         remote.send(shuffle ? "shuffleSelection" : "startSelection", .library(row?.id ?? "songs"), from: state,
                     playlist: row?.playlistKey ?? collection?.playlistKey)
     }
@@ -621,7 +646,7 @@ private struct LibraryResults: View {
         let prefix = row.kind == .songs ? "library" : (row.kind == .playlists && row.catalogue != true ? "playlist" : "collection")
         let action = prefix + (next ? "Next" : "Last")
         return Button {
-            if let state = remote.state {
+            if !row.isPreview, let state = remote.state {
                 remote.send(action, .library(row.id), from: state, playlist: row.playlistKey ?? collection?.playlistKey)
             }
         } label: {
@@ -645,7 +670,9 @@ private struct LibraryResults: View {
     }
 
     @ViewBuilder private var footer: some View {
-        if let failure {
+        if remote.offline {
+            Label("Waiting for Cider", systemImage: "wifi.slash").foregroundStyle(.secondary).padding()
+        } else if let failure {
             VStack(spacing: 12) {
                 Text(failure.message).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 if retrying {
@@ -709,7 +736,7 @@ private struct LibraryResults: View {
     }
 
     private func loadImages(_ ids: [String]) async {
-        guard !ids.isEmpty, let link = remote.pairedLink else { return }
+        guard !ids.isEmpty, let link = remote.previewLink else { return }
         let wanted = Set(ids)
         // Long pages retain only a small working set of decoded images.
         if pictures.count > max(24, wanted.count * 2) { pictures = pictures.filter { wanted.contains($0.key) } }
@@ -729,11 +756,12 @@ private struct LibraryResults: View {
         await Task.yield()
         guard !Task.isCancelled else { return }
         let local = await link.cachedLibraryCovers(pending)
-        guard !Task.isCancelled, remote.pairedLink === link else { return }
+        guard !Task.isCancelled, remote.previewLink === link else { return }
         if !local.isEmpty {
             pictures.merge(local) { _, new in new }
             pending.removeAll { local[$0.id] != nil }
         }
+        guard !showingPreview, !pending.contains(where: \.isPreview) else { return }
         for start in stride(from: 0, to: pending.count, by: 12) {
             let batch = Array(pending.dropFirst(start).prefix(12))
             for attempt in 0..<2 {
@@ -755,7 +783,36 @@ private struct LibraryResults: View {
         }
     }
 
-    private func load(_ offset: Int, version: UUID, refresh: Bool = false) async {
+    private func restorePreview() async {
+        guard visible, query.snapshotKey != nil, next == 0, rows.isEmpty,
+              let link = remote.previewLink, let saved = await link.preview(query),
+              !Task.isCancelled, remote.previewLink === link, next == 0, rows.isEmpty else { return }
+        rows = saved.items ?? []
+        total = saved.total
+        next = nil
+        showingPreview = true
+    }
+
+    private func synchronize(_ change: Int) async {
+        // A local Music edit can precede the cloud response. Collapse bursts
+        // and check again after propagation. Only the visible view polls.
+        var followUp = change != 0 && seenChange != change
+        if followUp {
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+        }
+        while !Task.isCancelled && syncKey == change {
+            if !refreshing && !retrying && (!paginated || atTop) {
+                await load(0, version: revision, refresh: true, automatic: true)
+                if Task.isCancelled { return }
+                seenChange = change
+            }
+            if home && !followUp && failure == nil { return }
+            do { try await Task.sleep(for: .seconds(followUp ? 5 : 30)) } catch { return }
+            followUp = false
+        }
+    }
+
+    private func load(_ offset: Int, version: UUID, refresh: Bool = false, automatic: Bool = false) async {
         guard let link = remote.pairedLink else { return }
         do {
             if offset == 0 && !query.term.isEmpty { try await Task.sleep(for: .milliseconds(200)) }
@@ -768,10 +825,15 @@ private struct LibraryResults: View {
                 return
             }
             guard refresh || offset == next else { return }
+            if automatic && paginated && !atTop { return }
             failure = nil
+            let rendered = query.snapshotKey != nil && offset == 0 ? page.displayItems() : items
             if offset == 0 {
-                let currentIDs = Set(items.map(\.id))
-                visibleIDs.removeAll { !currentIDs.contains($0) }
+                showingPreview = false
+                paginated = false
+                let displays = Set(rendered.map(\.displayID))
+                visibleIDs.removeAll { !displays.contains($0) }
+                let currentIDs = Set(rendered.map(\.id))
                 pictures = pictures.filter { $0.key == collection?.id || currentIDs.contains($0.key) }
             }
             if home || discovery {
@@ -780,9 +842,10 @@ private struct LibraryResults: View {
             if query.kind == .all {
                 rows = LibraryItem.mixed(items, matching: query.term)
             } else if offset == 0 {
-                rows = items
+                rows = rendered
             } else {
-                rows.append(contentsOf: items)
+                paginated = true
+                rows.append(contentsOf: rendered)
             }
             if playlists && query.term.isEmpty { remote.playlistUsage.observe(rows) }
             total = page.total
@@ -814,12 +877,14 @@ private struct LibraryResults: View {
                 }
             }
             .contextMenu { actions(row) }
+            .disabled(row.isPreview || remote.pairedLink == nil)
         } else {
             NavigationLink(value: LibraryRoute.collection(row, zoom)) {
                 label(row, accessory: "chevron.right")
             }.buttonStyle(.plain)
                 .matchedTransitionSource(id: row.id, in: zoom)
                 .contextMenu { actions(row) }
+                .disabled(row.isPreview || remote.pairedLink == nil)
         }
     }
 
@@ -828,7 +893,7 @@ private struct LibraryResults: View {
             .aspectRatio(1, contentMode: .fit)
             .frame(width: large ? nil : 54, height: large ? nil : 54)
             .overlay {
-                if let image = pictures[row.id] ?? remote.pairedLink?.libraryImages.object(forKey: row.coverCacheKey as NSString) {
+                if let image = pictures[row.id] ?? remote.previewLink?.libraryImages.object(forKey: row.coverCacheKey as NSString) {
                     Image(uiImage: image).resizable().scaledToFill()
                 } else {
                     Image(systemName: row.kind.symbol).font(large ? .largeTitle : .title3)

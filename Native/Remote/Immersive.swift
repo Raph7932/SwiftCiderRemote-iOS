@@ -75,13 +75,19 @@ struct Immersive: View {
         }
         .onPreferenceChange(CollectionVisible.self) { collectionOpen = $0 }
         .tabBarMinimizeBehavior(.onScrollDown)
+        .task(id: phase == .active && remote.previewLink != nil) {
+            guard phase == .active, remote.previewLink != nil else { return }
+            await PhoneMusic.watchLibrary(remote)
+        }
         .task(id: phase == .active && remote.pairedLink != nil) {
             guard phase == .active, let link = remote.pairedLink else { return }
             do {
                 try await Task.sleep(for: .milliseconds(450))
-                _ = try await link.library(LibraryQuery(.recent, collection: nil, search: ""))
+                guard pane != .library else { return }
+                _ = try await link.library(LibraryQuery(.recent, collection: nil, search: ""), refresh: true)
                 try Task.checkCancellation()
-                _ = try await link.library(LibraryQuery(.playlists, collection: nil, search: ""))
+                guard pane != .library, remote.pairedLink === link else { return }
+                _ = try await link.library(LibraryQuery(.playlists, collection: nil, search: ""), refresh: true)
             } catch { return }
         }
         .onChange(of: motionCovers) { _, _ in remote.publishSystemState() }
@@ -250,7 +256,8 @@ struct Immersive: View {
     // Give the system zoom the entire tab, including the regions behind
     // the status bar and tab accessory. Inset rows, never the navigation stack.
     @ViewBuilder private func content(_ page: Pane) -> some View {
-        if (page == .home || page == .new || page == .library || page == .search), let state = remote.state {
+        if !remote.denied && (page == .home || page == .library ||
+                              ((page == .new || page == .search) && remote.state != nil)) {
             let browser = LibraryScreen(remote: remote, visible: pane == page && phase == .active && !playerOpen,
                                         page: page, connection: { info = true }, sound: { showSound = true })
                 .background {
@@ -260,15 +267,15 @@ struct Immersive: View {
                 }
                 // Keep navigation responsive through Smooth Skip. Library
                 // actions check the playback state and ticket individually.
-                .disabled(remote.offline)
-                .opacity(remote.offline ? 0.58 : 1)
                 .overlay(alignment: .top) { noticeBanner }
             if #available(iOS 26.1, *) {
                 browser
             } else {
                 browser.safeAreaInset(edge: .bottom, spacing: 6) {
-                    MiniPlayer(remote: remote, state: state, expand: expandPlayer)
-                        .frame(maxWidth: 560).padding(.horizontal, 16).opacity(playerOpen ? 0 : 1)
+                    if let state = remote.state {
+                        MiniPlayer(remote: remote, state: state, expand: expandPlayer)
+                            .frame(maxWidth: 560).padding(.horizontal, 16).opacity(playerOpen ? 0 : 1)
+                    }
                 }
             }
         } else {
