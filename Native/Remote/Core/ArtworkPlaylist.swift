@@ -3,7 +3,30 @@ import Foundation
 // Only accept Apple's editorial video hosts, including for relative playlist
 // entries. Select one self-contained video, never stitch or decrypt segments.
 enum ArtworkPlaylist {
-    enum Shape { case tall, square }
+    enum Shape: String, Sendable { case tall = "3:4", square = "1:1" }
+
+    struct Request: Hashable, Sendable {
+        let source: URL
+        let shapes: Set<Shape>
+    }
+
+    // motionURL is portrait-first. With a square-only album both helper fields
+    // point at the same video. Older helpers supplied just one untyped URL.
+    static func lockScreenRequests(primary: URL?, square: URL?, supported: Set<Shape>) -> [Request] {
+        guard !supported.isEmpty else { return [] }
+        guard let square else {
+            guard let primary else { return [] }
+            return [Request(source: primary, shapes: supported)]
+        }
+        var requests: [Request] = []
+        if supported.contains(.square) {
+            requests.append(Request(source: square, shapes: [.square]))
+        }
+        if let primary, primary != square, supported.contains(.tall) {
+            requests.append(Request(source: primary, shapes: [.tall]))
+        }
+        return requests
+    }
 
     static func url(_ raw: String, base: URL? = nil) -> URL? {
         guard raw.utf8.count <= 4096, !raw.contains("\\"),
