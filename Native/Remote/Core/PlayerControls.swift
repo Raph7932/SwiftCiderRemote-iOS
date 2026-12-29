@@ -1,6 +1,15 @@
 import Foundation
 import CoreGraphics
 
+struct MiniBarLayout {
+    let compact: Bool
+    var side: CGFloat { compact ? 32 : 40 }
+    var corner: CGFloat { compact ? 8 : 7 }
+    var leading: CGFloat { 12 }
+    var trailing: CGFloat { compact ? 5 : 12 }
+    var spacing: CGFloat { compact ? 2 : 8 }
+}
+
 enum PlayerPanel: Equatable {
     case artwork, lyrics, queue
 

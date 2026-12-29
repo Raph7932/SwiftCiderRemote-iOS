@@ -13,6 +13,7 @@ struct Immersive: View {
     @State private var playerInfo = false
     @State private var playerSound = false
     @State private var barFrame = CGRect.zero
+    @State private var barInline = false
     private var playerVisible: Bool { playerOpen || (!remote.remembered && pane == .home) }
     @AppStorage("motionCovers") private var motionCovers = true
     @AppStorage("suggestHandoff") private var suggestHandoff = true
@@ -61,7 +62,7 @@ struct Immersive: View {
             }
         }
         .tint(Color(red: 1, green: 0.22, blue: 0.36))
-        .modifier(PlayerAccessory(remote: remote, frame: $barFrame, covered: playerOpen, enabled: remote.remembered || pane != .home,
+        .modifier(PlayerAccessory(remote: remote, frame: $barFrame, inline: $barInline, covered: playerOpen, enabled: remote.remembered || pane != .home,
                                   expand: expandPlayer))
         .allowsHitTesting(!playerOpen)
         .accessibilityHidden(playerOpen)
@@ -118,7 +119,7 @@ struct Immersive: View {
 
     @ViewBuilder private var expandedPlayer: some View {
         if let state = remote.state {
-            MusicPlayer(remote: remote, state: state, motion: motion, origin: barFrame,
+            MusicPlayer(remote: remote, state: state, motion: motion, origin: barFrame, inlineOrigin: barInline,
                         active: playerVisible && !playerInfo && !playerSound && phase == .active,
                         close: { playerOpen = false }, connection: { playerInfo = true },
                         sound: { playerSound = true })
@@ -547,6 +548,7 @@ struct TransitionWave: View {
 private struct PlayerAccessory: ViewModifier {
     let remote: Remote
     @Binding var frame: CGRect
+    @Binding var inline: Bool
     let covered: Bool
     let enabled: Bool
     let expand: () -> Void
@@ -555,7 +557,8 @@ private struct PlayerAccessory: ViewModifier {
         if #available(iOS 26.1, *) {
             content.tabViewBottomAccessory(isEnabled: enabled && remote.state != nil) {
                 if let state = remote.state {
-                    MiniPlayer(remote: remote, state: state, expand: expand)
+                    MiniPlayer(remote: remote, state: state, expand: expand,
+                               placementChanged: { inline = $0 }, covered: covered)
                         .frame(maxWidth: 620)
                         .opacity(covered ? 0 : 1)
                         .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { rect in

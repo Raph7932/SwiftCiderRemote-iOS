@@ -680,7 +680,7 @@ private struct LibraryResults: View {
         if playlists { visibleRows = remote.playlistUsage.sorted(visibleRows, by: order) }
         if let collection, collection.cover != nil { visibleRows.insert(collection, at: 0) }
         var cached = [String:UIImage]()
-        let pending = visibleRows.filter { row in
+        var pending = visibleRows.filter { row in
             guard pictures[row.id] == nil else { return false }
             guard let image = link.libraryImages.object(forKey: row.coverCacheKey as NSString) else { return true }
             cached[row.id] = image
@@ -690,6 +690,13 @@ private struct LibraryResults: View {
         guard !pending.isEmpty else { return }
         // Coalesce visibility callbacks from the same layout pass.
         await Task.yield()
+        guard !Task.isCancelled else { return }
+        let local = await link.cachedPlaylistCovers(pending)
+        guard !Task.isCancelled, remote.pairedLink === link else { return }
+        if !local.isEmpty {
+            pictures.merge(local) { _, new in new }
+            pending.removeAll { local[$0.id] != nil }
+        }
         for start in stride(from: 0, to: pending.count, by: 12) {
             let batch = Array(pending.dropFirst(start).prefix(12))
             for attempt in 0..<2 {

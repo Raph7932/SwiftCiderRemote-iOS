@@ -7,6 +7,52 @@ final class ProtocolTests: XCTestCase {
     let claim = String(repeating: "a", count: 64)
     let origin = "https://desktop.example.ts.net:51040"
 
+    func testPlaylistThumbnailsSurviveRelaunchAndRespectRevisionsAndPairing() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let scope = UUID()
+        let first = PlaylistCoverCache(root: dir)
+        let original = CiderProtocol.LibraryItem(id: "row1", kind: .playlists, title: "Mix", artist: "", album: "",
+            count: 2, cover: "row1", available: true, imageKey: "art1", playlistKey: "stable", modified: 123)
+        var reopened = CiderProtocol.LibraryItem(id: "row2", kind: .playlists, title: "Mix", artist: "", album: "",
+            count: 2, cover: "row2", available: true, imageKey: "art2", playlistKey: "stable", modified: 123)
+        let data = Data([1,2,3,4])
+        await first.store(data, for: [original], scope: scope)
+        let second = PlaylistCoverCache(root: dir)
+        let hit = await second.images(for: [reopened], scope: scope)
+        XCTAssertEqual(hit, ["art2": data])
+        let unrelated = await second.images(for: [reopened], scope: UUID())
+        XCTAssertTrue(unrelated.isEmpty)
+        reopened.modified = 124
+        let changed = await second.images(for: [reopened], scope: scope)
+        XCTAssertTrue(changed.isEmpty)
+        await second.clear(scope)
+        let forgotten = await second.images(for: [original], scope: scope)
+        XCTAssertTrue(forgotten.isEmpty)
+    }
+
+    func testPlaylistCacheIsBoundedAndExpiresAndIgnoresSongArt() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let scope = UUID()
+        let cache = PlaylistCoverCache(root: dir, limit: 6)
+        func row(_ id: String, _ kind: LibraryCategory) -> CiderProtocol.LibraryItem {
+            .init(id: id, kind: kind, title: "", artist: "", album: "", count: nil,
+                  cover: id, available: true, imageKey: id)
+        }
+        let a = row("one", .playlists), b = row("two", .playlists)
+        XCTAssertNil(row("song", .songs).playlistImageID)
+        XCTAssertNil(row("album", .albums).playlistImageID)
+        await cache.store(Data(repeating: 1, count: 4), for: [a], scope: scope)
+        let aURL = dir.appendingPathComponent(scope.uuidString).appendingPathComponent(try XCTUnwrap(a.playlistImageID))
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-60)], ofItemAtPath: aURL.path)
+        await cache.store(Data(repeating: 2, count: 4), for: [b], scope: scope)
+        let retained = await cache.images(for: [a,b], scope: scope)
+        XCTAssertEqual(retained, ["two": Data(repeating: 2, count: 4)])
+        let expired = await cache.images(for: [b], scope: scope, now: Date().addingTimeInterval(8 * 86400))
+        XCTAssertTrue(expired.isEmpty)
+    }
+
     func testCoverBatchUsesVisibleHandlesAndSharesOnlyMatchingImages() {
         let key = String(repeating: "f", count: 48)
         func playlist(_ token: String, _ image: String?) -> CiderProtocol.LibraryItem {
@@ -90,6 +136,19 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(panel.art.minY + 62, 81, accuracy: 5)
         XCTAssertEqual(panel.art.width, 72, accuracy: 1)
         XCTAssertEqual(panel.heading.minX, 116, accuracy: 2)
+    }
+
+    func testInlineCoverClearsGlassEndCapAndLeavesSpaceForTitle() {
+        let layout = MiniBarLayout(compact: true)
+        for height: CGFloat in [44, 48, 52] {
+            let radius = height / 2
+            let dx = radius - layout.leading - layout.corner
+            let dy = layout.side / 2 - layout.corner
+            XCTAssertGreaterThan(radius - hypot(dx, dy) - layout.corner, 4)
+        }
+        let title = 260 - layout.leading - layout.side - 8 - layout.spacing * 2 - 88 - layout.trailing
+        XCTAssertGreaterThanOrEqual(title, 110)
+        XCTAssertEqual(MiniBarLayout(compact: false).side, 40)
     }
 
     func testMiniBarReboundMatchesRecordedDismissal() {

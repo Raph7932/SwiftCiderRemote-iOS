@@ -3,6 +3,22 @@ import Security
 import UIKit
 
 enum PCKeychain {
+    // Separate storage namespace, unrelated to the PC URL and credentials.
+    private static let scopeKey = "playlistCoverScope"
+
+    static func coverScope() -> UUID {
+        if let raw = UserDefaults.standard.string(forKey: scopeKey), let id = UUID(uuidString: raw) { return id }
+        let id = UUID()
+        UserDefaults.standard.set(id.uuidString, forKey: scopeKey)
+        return id
+    }
+
+    private static func discardCovers() {
+        guard let raw = UserDefaults.standard.string(forKey: scopeKey), let id = UUID(uuidString: raw) else { return }
+        UserDefaults.standard.removeObject(forKey: scopeKey)
+        Task { await PlaylistCoverCache.shared.clear(id) }
+    }
+
     private static var query: [String: Any] {
         [kSecClass as String: kSecClassGenericPassword,
          kSecAttrService as String: "local.swiftcider.remote.pc",
@@ -26,11 +42,13 @@ enum PCKeychain {
         item[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         guard SecItemAdd(item as CFDictionary, nil) == errSecSuccess,
               try load()?.data == pc.data else { throw LinkError.storage }
+        discardCovers()
     }
 
     static func remove() throws {
         let status = SecItemDelete(query as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else { throw LinkError.storage }
+        discardCovers()
     }
 }
 
@@ -52,10 +70,12 @@ final class Bridge {
     private var cookie: String?
 
     private(set) var saved: SavedPC?
+    private var coverScope: UUID?
 
     init(_ pairing: Pairing, saved: SavedPC? = nil) {
         self.pairing = pairing
         self.saved = saved
+        if saved != nil { coverScope = PCKeychain.coverScope() }
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
         config.httpShouldSetCookies = false
@@ -90,6 +110,7 @@ final class Bridge {
                   let pc = SavedPC(pairing, token: token) else { throw LinkError.invalid }
             try PCKeychain.save(pc)
             saved = pc
+            coverScope = PCKeychain.coverScope()
             return
         }
         guard let value = Pairing.sessionCookie(http.value(forHTTPHeaderField: "Set-Cookie")) else {
@@ -190,6 +211,23 @@ final class Bridge {
         return pictures
     }
 
+    // Disk hits bypass the network slot, even when an earlier page is still downloading.
+    func cachedPlaylistCovers(_ rows: [LibraryItem]) async -> [String:UIImage] {
+        guard let coverScope, rows.contains(where: { $0.kind == .playlists }) else { return [:] }
+        let bytes = await PlaylistCoverCache.shared.images(for: rows, scope: coverScope)
+        guard !bytes.isEmpty, !Task.isCancelled else { return [:] }
+        let decoded = await Task.detached(priority: .userInitiated) {
+            bytes.compactMapValues { CoverArt.thumbnail($0) }
+        }.value
+        var images = [String:UIImage]()
+        for row in rows {
+            guard let image = decoded[row.coverCacheKey] else { continue }
+            libraryImages.setObject(image, forKey: row.coverCacheKey as NSString)
+            images[row.id] = image
+        }
+        return images
+    }
+
     func libraryCovers(_ rows: [LibraryItem], receive: @escaping @MainActor ([String:UIImage]) -> Void) async throws {
         try await withCoverSlot {
             // The previous request may have filled the cache while we waited.
@@ -206,12 +244,15 @@ final class Bridge {
             let (stream, response) = try await self.session.bytes(for: request)
             let progressive = response.mimeType == "application/x-ndjson"
             _ = try self.checked(response, type: progressive ? "application/x-ndjson" : "application/json")
-            try await Self.decodeCovers(stream, ids: batch.ids, progressive: progressive) { id, image in
+            try await Self.decodeCovers(stream, ids: batch.ids, progressive: progressive) { id, image, data in
                 guard let matches = batch.rowsByID[id], let row = matches.first else { return }
                 self.libraryImages.setObject(image, forKey: row.coverCacheKey as NSString)
                 var updates = [String:UIImage]()
                 for match in matches { updates[match.id] = image }
                 receive(updates)
+                if let scope = self.coverScope, matches.contains(where: { $0.kind == .playlists }) {
+                    await PlaylistCoverCache.shared.store(data, for: matches, scope: scope)
+                }
             }
         }
     }
@@ -220,7 +261,7 @@ final class Bridge {
     // single object per line so a slow CDN response cannot hide fast covers.
     private nonisolated static func decodeCovers(_ stream: URLSession.AsyncBytes, ids: [String],
                                                 progressive: Bool,
-                                                receive: @MainActor (String, UIImage) -> Void) async throws {
+                                                receive: @MainActor (String, UIImage, Data) async -> Void) async throws {
         var remaining = Set(ids)
         var budget = 4_000_000
         for try await line in stream.lines {
@@ -232,7 +273,7 @@ final class Bridge {
             for (id, encoded) in images {
                 guard remaining.remove(id) != nil else { throw LinkError.invalid }
                 if let data = Assets.decodeImage(encoded), let image = CoverArt.thumbnail(data) {
-                    await receive(id, image)
+                    await receive(id, image, data)
                 }
             }
         }

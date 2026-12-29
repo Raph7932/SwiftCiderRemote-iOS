@@ -5,6 +5,7 @@ struct MusicPlayer: View {
     let state: Snapshot
     let motion: URL?
     let origin: CGRect
+    let inlineOrigin: Bool
     let active: Bool
     let close: () -> Void
     let connection: () -> Void
@@ -57,7 +58,7 @@ struct MusicPlayer: View {
                         layer.opacity(dismissing && !reduce ? 0 : 1)
                     }
                     .overlay(alignment: .topLeading) {
-                        MiniPlayer(remote: remote, state: state, expand: {})
+                        MiniPlayer(remote: remote, state: state, expand: {}, inlineOverride: inlineOrigin)
                             .frame(width: bar.width, height: bar.height)
                             .offset(x: bar.minX)
                             .opacity(expanded || reduce ? 0 : 1)

@@ -295,20 +295,27 @@ struct MiniPlayer: View {
     let remote: Remote
     let state: Snapshot
     let expand: () -> Void
+    var inlineOverride: Bool? = nil
+    var placementChanged: ((Bool) -> Void)? = nil
+    var covered = false
     @Environment(\.tabViewBottomAccessoryPlacement) private var placement
-    private var compact: Bool { placement == .inline }
+    private var compact: Bool { inlineOverride ?? (placement == .inline) }
+    private var image: UIImage? {
+        if let row = remote.preview { return row.cover.flatMap { remote.thumbnails[$0] } }
+        return remote.artwork
+    }
+
     var body: some View {
-        HStack(spacing: 8) {
+        let layout = MiniBarLayout(compact: compact)
+        let title = remote.preview?.title ?? state.title
+        HStack(spacing: layout.spacing) {
             Button(action: expand) {
-                HStack {
-                    if let row = remote.preview {
-                        Sleeve(image: row.cover.flatMap { remote.thumbnails[$0] }, radius: 7)
-                            .frame(width: 40, height: 40)
-                    } else {
-                        Sleeve(image: remote.artwork, radius: 7).frame(width: 40, height: 40)
-                    }
+                HStack(spacing: 8) {
+                    Sleeve(image: image, radius: layout.corner)
+                        .frame(width: layout.side, height: layout.side)
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(verbatim: remote.preview?.title ?? state.title).font(.subheadline.bold()).lineLimit(1)
+                        MiniTitle(title: title, canScroll: compact && !covered && inlineOverride == nil)
+                            .font(.subheadline.bold()).id(title)
                         if !compact {
                             Text(verbatim: remote.preview == nil ? state.artist : "In Queue · Changing track")
                                 .font(.caption).foregroundStyle(.secondary).lineLimit(1)
@@ -325,9 +332,62 @@ struct MiniPlayer: View {
             PlaybackButton(remote: remote, state: state, direction: 1, size: 17, small: true)
         }
         .buttonStyle(.plain)
-        .padding(.horizontal, compact ? 4 : 12)
+        .padding(.leading, layout.leading)
+        .padding(.trailing, layout.trailing)
+        .onChange(of: compact, initial: true) { _, value in placementChanged?(value) }
         .background {
             if placement == nil { Capsule().fill(.ultraThinMaterial) }
+        }
+    }
+}
+
+private struct MiniTitle: View {
+    let title: String
+    let canScroll: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduce
+    @Environment(\.layoutDirection) private var direction
+    @Environment(\.scenePhase) private var phase
+    @State private var textWidth: CGFloat = 0
+    @State private var travel: CGFloat = 0
+
+    var body: some View {
+        let label = Text(verbatim: title).lineLimit(1)
+        if canScroll && !reduce && phase == .active {
+            // The measured text never participates in the bar's layout.
+            label.hidden().overlay {
+                GeometryReader { bounds in
+                    let distance = max(0, textWidth - bounds.size.width)
+                    label.fixedSize()
+                        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { textWidth = $0 }
+                        .offset(x: direction == .rightToLeft ? travel : -travel)
+                        .task(id: distance) {
+                            travel = 0
+                            guard distance > 1 else { return }
+                            let duration = max(1.1, Double(distance) / 27)
+                            while !Task.isCancelled {
+                                do { try await Task.sleep(for: .seconds(1.6)) } catch { return }
+                                withAnimation(.linear(duration: duration)) { travel = travel == 0 ? distance : 0 }
+                                do { try await Task.sleep(for: .seconds(duration)) } catch { return }
+                            }
+                        }
+                }
+                .mask {
+                    GeometryReader { box in
+                        let overflow = textWidth - box.size.width
+                        HStack(spacing: 0) {
+                            LinearGradient(colors: [travel > 0 ? .clear : .white, .white],
+                                           startPoint: .leading, endPoint: .trailing).frame(width: 8)
+                            Color.white
+                            LinearGradient(colors: [.white, overflow - travel > 1 ? .clear : .white],
+                                           startPoint: .leading, endPoint: .trailing).frame(width: 8)
+                        }
+                    }
+                }
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(title)
+        } else {
+            label.minimumScaleFactor(0.90)
         }
     }
 }
