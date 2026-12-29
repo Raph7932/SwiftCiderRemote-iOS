@@ -277,7 +277,7 @@ private struct LibraryResults: View {
         return nil
     }
     private var covers: [String] {
-        guard visible else { return [] }
+        guard visible, !remote.offline else { return [] }
         var ids = visibleIDs
         if let cover = collection?.cover { ids.insert(cover, at: 0) }
         return ids
@@ -315,7 +315,10 @@ private struct LibraryResults: View {
             .padding(.bottom, 12)
         }
         .scrollDismissesKeyboard(.interactively)
-        .onScrollTargetVisibilityChange(idType: String.self, threshold: 0.03) { if !featured && !home && !discovery { visibleIDs = $0.sorted() } }
+        .onScrollTargetVisibilityChange(idType: String.self, threshold: 0.03) { ids in
+            guard !featured && !home && !discovery else { return }
+            if Set(visibleIDs) != Set(ids) { visibleIDs = ids }
+        }
         .task(id: visible && !remote.offline) {
             guard home || discovery, visible, !remote.offline, let lastHomeLoad, !refreshing,
                   ProcessInfo.processInfo.systemUptime - lastHomeLoad > 60 else { return }
@@ -672,38 +675,40 @@ private struct LibraryResults: View {
     private func loadImages(_ ids: [String]) async {
         guard !ids.isEmpty, let link = remote.pairedLink else { return }
         if pictures.count > 80 { pictures = pictures.filter { ids.contains($0.key) } }
-        for id in ids where pictures[id] == nil {
-            pictures[id] = link.libraryImages.object(forKey: id as NSString)
+        let wanted = Set(ids)
+        var visibleRows = rows.filter { $0.cover != nil && wanted.contains($0.id) }
+        if playlists { visibleRows = remote.playlistUsage.sorted(visibleRows, by: order) }
+        if let collection, collection.cover != nil { visibleRows.insert(collection, at: 0) }
+        var cached = [String:UIImage]()
+        let pending = visibleRows.filter { row in
+            guard pictures[row.id] == nil else { return false }
+            guard let image = link.libraryImages.object(forKey: row.coverCacheKey as NSString) else { return true }
+            cached[row.id] = image
+            return false
         }
-        let eligible = Set(rows.compactMap(\.cover) + [collection?.cover].compactMap { $0 })
-        var pending = ids.filter { eligible.contains($0) && pictures[$0] == nil }
+        if !cached.isEmpty { pictures.merge(cached) { _, new in new } }
         guard !pending.isEmpty else { return }
-        do {
-            try await Task.sleep(for: .milliseconds(45))
-            while !pending.isEmpty {
-                let batch = Array(pending.prefix(6))
-                pending.removeFirst(batch.count)
-                for attempt in 0..<2 {
-                    try Task.checkCancellation()
-                    do {
-                        let found = try await link.thumbnails(batch)
-                        try Task.checkCancellation()
-                        // Decode the whole visible batch away from the navigation animation.
-                        let decoded = await Task.detached(priority: .userInitiated) {
-                            found.compactMapValues { CoverArt.thumbnail($0) }
-                        }.value
-                        try Task.checkCancellation()
-                        for (key, image) in decoded { link.libraryImages.setObject(image, forKey: key as NSString) }
+        // Coalesce visibility callbacks from the same layout pass.
+        await Task.yield()
+        for start in stride(from: 0, to: pending.count, by: 12) {
+            let batch = Array(pending.dropFirst(start).prefix(12))
+            for attempt in 0..<2 {
+                guard !Task.isCancelled, remote.pairedLink === link else { return }
+                do {
+                    try await link.libraryCovers(batch) { decoded in
+                        guard remote.pairedLink === link else { return }
                         withAnimation(reduce ? nil : .easeOut(duration: 0.16)) {
                             pictures.merge(decoded) { _, new in new }
                         }
-                        break
-                    } catch {
-                        if attempt == 0 { try await Task.sleep(for: .milliseconds(180)) }
                     }
+                    break
+                } catch LinkError.denied {
+                    return
+                } catch {
+                    if attempt == 0 { try? await Task.sleep(for: .milliseconds(180)) }
                 }
             }
-        } catch { return }
+        }
     }
 
     private func load(_ offset: Int, version: UUID, refresh: Bool = false) async {
@@ -775,7 +780,7 @@ private struct LibraryResults: View {
             .aspectRatio(1, contentMode: .fit)
             .frame(width: large ? nil : 54, height: large ? nil : 54)
             .overlay {
-                if let image = pictures[row.id] ?? remote.pairedLink?.libraryImages.object(forKey: row.id as NSString) {
+                if let image = pictures[row.id] ?? remote.pairedLink?.libraryImages.object(forKey: row.coverCacheKey as NSString) {
                     Image(uiImage: image).resizable().scaledToFill()
                 } else {
                     Image(systemName: row.kind.symbol).font(large ? .largeTitle : .title3)

@@ -67,6 +67,7 @@ final class Bridge {
 
     func close() {
         cookie = nil
+        coverJob?.cancel()
         session.invalidateAndCancel()
     }
 
@@ -152,14 +153,89 @@ final class Bridge {
         return read
     }
 
-    func thumbnails(_ ids: [String]) async throws -> [String:Data] {
+    private func coverRequest(_ ids: [String]) throws -> URLRequest {
         guard !ids.isEmpty, ids.count <= 12, ids.allSatisfy({
             $0.utf8.count == 48 && $0.allSatisfy(\.isHexDigit)
         }) else { throw LinkError.invalid }
         var request = authenticated("covers")
         request.setValue(ids.joined(separator: ","), forHTTPHeaderField: "X-Cover-IDs")
-        let result: [String:String] = try await read(request)
-        return result.filter { ids.contains($0.key) }.compactMapValues { Assets.decodeImage($0) }
+        return request
+    }
+
+    // The PC accepts one cover request at a time. Finish a started page
+    // even when scrolling cancels the caller. Drop obsolete waiting pages.
+    private var coverJob: Task<Void, Error>?
+
+    private func withCoverSlot(_ work: @escaping @MainActor () async throws -> Void) async throws {
+        while let job = coverJob {
+            _ = await job.result
+            try Task.checkCancellation()
+        }
+        try Task.checkCancellation()
+        let job = Task { @MainActor in
+            defer { self.coverJob = nil }
+            try await work()
+        }
+        coverJob = job
+        try await job.value
+    }
+
+    func thumbnails(_ ids: [String]) async throws -> [String:Data] {
+        let request = try coverRequest(ids)
+        var pictures = [String:Data]()
+        try await withCoverSlot {
+            let result: [String:String] = try await self.read(request)
+            pictures = result.filter { ids.contains($0.key) }.compactMapValues { Assets.decodeImage($0) }
+        }
+        return pictures
+    }
+
+    func libraryCovers(_ rows: [LibraryItem], receive: @escaping @MainActor ([String:UIImage]) -> Void) async throws {
+        try await withCoverSlot {
+            // The previous request may have filled the cache while we waited.
+            var cached = [String:UIImage]()
+            let batch = LibraryCoverBatch(rows.filter { row in
+                guard let image = self.libraryImages.object(forKey: row.coverCacheKey as NSString) else { return true }
+                cached[row.id] = image
+                return false
+            })
+            if !cached.isEmpty { receive(cached) }
+            guard !batch.ids.isEmpty else { return }
+            var request = try self.coverRequest(batch.ids)
+            request.setValue("application/x-ndjson", forHTTPHeaderField: "Accept")
+            let (stream, response) = try await self.session.bytes(for: request)
+            let progressive = response.mimeType == "application/x-ndjson"
+            _ = try self.checked(response, type: progressive ? "application/x-ndjson" : "application/json")
+            try await Self.decodeCovers(stream, ids: batch.ids, progressive: progressive) { id, image in
+                guard let matches = batch.rowsByID[id], let row = matches.first else { return }
+                self.libraryImages.setObject(image, forKey: row.coverCacheKey as NSString)
+                var updates = [String:UIImage]()
+                for match in matches { updates[match.id] = image }
+                receive(updates)
+            }
+        }
+    }
+
+    // Older helpers return one compact JSON object. Newer ones send a
+    // single object per line so a slow CDN response cannot hide fast covers.
+    private nonisolated static func decodeCovers(_ stream: URLSession.AsyncBytes, ids: [String],
+                                                progressive: Bool,
+                                                receive: @MainActor (String, UIImage) -> Void) async throws {
+        var remaining = Set(ids)
+        var budget = 4_000_000
+        for try await line in stream.lines {
+            try Task.checkCancellation()
+            budget -= line.utf8.count
+            guard budget >= 0 else { throw LinkError.invalid }
+            let images = try JSONDecoder().decode([String:String].self, from: Data(line.utf8))
+            guard !progressive || images.count == 1 else { throw LinkError.invalid }
+            for (id, encoded) in images {
+                guard remaining.remove(id) != nil else { throw LinkError.invalid }
+                if let data = Assets.decodeImage(encoded), let image = CoverArt.thumbnail(data) {
+                    await receive(id, image)
+                }
+            }
+        }
     }
 
     // Limited to this paired connection. Coalesce warm-up and visible requests.

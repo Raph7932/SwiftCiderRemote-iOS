@@ -275,6 +275,14 @@ struct Snapshot: Decodable {
         if dolbyAtmos == true { return "Dolby Atmos" }
         return atmosAvailable == true ? "Dolby Atmos available" : nil
     }
+
+    var qualityLabel: String? {
+        guard state != .stopped else { return nil }
+        if let atmosLabel { return atmosLabel }
+        guard audioFlavor == "256" || audioFlavor == "64" else { return nil }
+        return StreamDetails(flavor: audioFlavor, route: nil).quality
+    }
+
     var desktopSongID: String?
     var motionURL: String?
     var motionSquareURL: String?

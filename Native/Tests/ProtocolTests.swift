@@ -7,6 +7,28 @@ final class ProtocolTests: XCTestCase {
     let claim = String(repeating: "a", count: 64)
     let origin = "https://desktop.example.ts.net:51040"
 
+    func testCoverBatchUsesVisibleHandlesAndSharesOnlyMatchingImages() {
+        let key = String(repeating: "f", count: 48)
+        func playlist(_ token: String, _ image: String?) -> CiderProtocol.LibraryItem {
+            let id = String(repeating: token, count: 48)
+            return .init(id: id, kind: .playlists, title: "Mix", artist: "", album: "", count: 2,
+                         cover: id, available: true, imageKey: image)
+        }
+        let a = playlist("c", key), b = playlist("a", nil), c = playlist("b", key)
+        let query = LibraryQuery(.playlists, collection: nil, search: "")
+        func accepts(_ rows: [CiderProtocol.LibraryItem]) -> Bool {
+            LibraryPage(items: rows, error: nil, total: rows.count, next: nil).accepts(query)
+        }
+        XCTAssertTrue(accepts([a,b,c]))
+        XCTAssertFalse(accepts([playlist("a", "invalid")]))
+        let batch = LibraryCoverBatch([a,b,c])
+        XCTAssertEqual(batch.ids, [a.id,b.id])
+        XCTAssertEqual(batch.rowsByID[a.id], [a,c])
+        XCTAssertEqual(b.coverCacheKey, b.id)
+        XCTAssertEqual(a.coverCacheKey, c.coverCacheKey)
+        XCTAssertNotEqual(a.coverCacheKey, playlist("c", String(repeating: "e", count: 48)).coverCacheKey)
+    }
+
     func testPlaylistSortMatchesPlaysAndConfirmedQueueUse() throws {
         let suite = "test.playlists." + UUID().uuidString
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
@@ -710,6 +732,22 @@ final class ProtocolTests: XCTestCase {
         XCTAssertEqual(try load(["atmosAvailable": true, "dolbyAtmos": true]).atmosLabel, "Dolby Atmos")
         XCTAssertNil(try load(["state": "stopped", "dolbyAtmos": true]).atmosLabel)
         XCTAssertEqual(try load(["lyricsPending": true]).lyricsPending, true)
+    }
+
+    func testQualityButtonFollowsPlaybackAndKeepsAtmosPriority() throws {
+        for code in ["256", "64"] {
+            let song = try load(["state": "playing", "audioFlavor": code])
+            XCTAssertEqual(song.qualityLabel, "AAC · \(code) kbps")
+            XCTAssertEqual(song.qualityLabel, StreamDetails(flavor: code, route: nil).quality)
+            XCTAssertEqual(try load(["state": "paused", "audioFlavor": code]).qualityLabel, song.qualityLabel)
+            XCTAssertEqual(try load(["atmosAvailable": true, "audioFlavor": code]).qualityLabel, "Dolby Atmos available")
+            XCTAssertNil(try load(["state": "stopped", "audioFlavor": code]).qualityLabel)
+        }
+        for code in ["atmos", "bin_64", "bin_256"] {
+            XCTAssertEqual(try load(["dolbyAtmos": true, "audioFlavor": code]).qualityLabel, "Dolby Atmos")
+        }
+        XCTAssertNil(try load().qualityLabel)
+        XCTAssertNil(try load(["audioFlavor": "unknown"]).qualityLabel)
     }
 
     func testAudioDetailsFollowTheActualStream() throws {

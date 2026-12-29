@@ -777,9 +777,9 @@ private struct MusicSlider: View {
     @Environment(\.accessibilityReduceMotion) private var reduce
     @Environment(\.layoutDirection) private var direction
 
-    private var atmos: String? {
+    private var quality: String? {
         guard !volume, !remote.offline, !remote.changingTrack, remote.preview == nil else { return nil }
-        return state.atmosLabel
+        return state.qualityLabel
     }
 
     private var action: String { volume ? "volume" : "seek" }
@@ -844,12 +844,16 @@ private struct MusicSlider: View {
         .disabled(state.tickets[action] == nil || remote.writing != nil || remote.offline || remote.changingTrack)
         // Separate from the seek gesture and its disabled/VoiceOver state.
         .overlay {
-            if let atmos, let showDetails {
+            if let quality, let showDetails {
                 GeometryReader { bounds in
                     Button(action: showDetails) {
                         HStack(spacing: 3) {
-                            AtmosMark().frame(width: 16, height: 11)
-                            Text(verbatim: atmos)
+                            if state.atmosLabel != nil {
+                                AtmosMark().frame(width: 16, height: 11)
+                            } else {
+                                Image(systemName: "waveform").font(.system(size: 12, weight: .semibold))
+                            }
+                            Text(verbatim: quality)
                                 .font(.system(size: state.dolbyAtmos == true ? 14 : 12, weight: .semibold))
                                 .lineLimit(1).minimumScaleFactor(0.70)
                         }
@@ -860,7 +864,7 @@ private struct MusicSlider: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel(atmos)
+                    .accessibilityLabel(quality)
                     .accessibilityHint("Shows audio quality and playback mode")
                     .position(x: bounds.size.width / 2, y: 40)
                 }

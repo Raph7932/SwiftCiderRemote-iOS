@@ -37,6 +37,8 @@ struct LibraryItem: Decodable, Identifiable, Hashable {
     let count: Int?
     let cover: String?
     let available: Bool
+    var imageKey: String?
+    var coverCacheKey: String { imageKey ?? id }
     var playlistKey: String?
     var recentIndex: Int?
     var added: Double?
@@ -171,8 +173,32 @@ struct LibraryPage: Decodable {
         if let next, !(next > query.offset && next <= query.offset + limit) { return false }
         return Set(items.map(\.id)).count == items.count && items.allSatisfy { row in
             row.id.utf8.count == 48 && row.id.allSatisfy(\.isHexDigit) &&
-                (row.cover == nil || row.cover == row.id)
+                (row.cover == nil || row.cover == row.id) &&
+                (row.imageKey.map { row.cover != nil && $0.utf8.count == 48 && $0.allSatisfy(\.isHexDigit) } ?? true)
         }
+    }
+}
+
+// Keep visible order and ask once for a repeated image. Only the original
+// short-lived row handle goes to the helper, never the image cache key.
+struct LibraryCoverBatch {
+    let ids: [String]
+    let rowsByID: [String: [LibraryItem]]
+
+    init(_ visible: [LibraryItem]) {
+        var ids = [String]()
+        var first = [String: String]()
+        var groups = [String: [LibraryItem]]()
+        for row in visible {
+            guard let id = row.cover, id == row.id else { continue }
+            if first[row.coverCacheKey] == nil {
+                first[row.coverCacheKey] = id
+                ids.append(id)
+            }
+            groups[first[row.coverCacheKey] ?? id, default: []].append(row)
+        }
+        self.ids = ids
+        rowsByID = groups
     }
 }
 
