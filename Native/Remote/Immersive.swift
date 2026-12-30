@@ -339,10 +339,10 @@ struct Immersive: View {
                         case .home, .new, .library, .settings, .search:
                             EmptyView() // Connected browsers own the full tab above.
                         case .queue:
-                            QueueView(remote: remote, state: state, visible: pane == .queue && !playerOpen).frame(maxWidth: 760)
+                            QueueView(remote: remote, state: state, visible: pane == .queue && !playerOpen).frame(maxWidth: .infinity)
                         case .lyrics:
                             LyricsView(remote: remote, lyrics: state.assets?.lyrics, visible: pane == .lyrics && !playerOpen)
-                                .id(state.context).frame(maxWidth: 800)
+                                .id(state.context).frame(maxWidth: .infinity)
                             if adjustLyrics && state.assets?.lyrics?.timed == true {
                                 LyricTimingControls().frame(maxWidth: 530).padding(.horizontal, 16)
                             }
@@ -459,7 +459,7 @@ private struct PlayerSurface: View {
             let w = proxy.size.width, h = proxy.size.height
             let wide = w > h && w >= 570 && !type.isAccessibilitySize
             if wide, showWords, let lyrics = state.assets?.lyrics, !lyrics.lines.isEmpty {
-                let column = min(w * 0.42, 475)
+                let column = w * 0.42
                 let side = max(62, min(column - 36, h - (h >= 490 ? 235 : 176)))
                 HStack(spacing: 16) {
                     ViewThatFits(in: .vertical) {
@@ -486,11 +486,11 @@ private struct PlayerSurface: View {
                 }
             } else if wide {
                 HStack(spacing: 44) {
-                    album.frame(width: max(80, min(w * 0.41, h - 16, 500)))
+                    album.frame(width: max(80, min(w * 0.41, h - 16)))
                     ViewThatFits(in: .vertical) {
                         Deck(remote: remote, state: state)
                         ScrollView { Deck(remote: remote, state: state) }
-                    }.frame(maxWidth: 480)
+                    }.frame(maxWidth: w * 0.48)
                 }.padding(.horizontal, 28).frame(width: w, height: h)
             } else {
                 let size = min(w - 60, max(110, h - 302), 480)
@@ -595,7 +595,7 @@ private struct PlayerAccessory: ViewModifier {
                 if let state = remote.state {
                     MiniPlayer(remote: remote, state: state, expand: expand,
                                placementChanged: { inline = $0 }, covered: covered)
-                        .frame(maxWidth: 620)
+                        .frame(maxWidth: UIDevice.current.userInterfaceIdiom == .pad ? .infinity : 620)
                         .opacity(covered ? 0 : 1)
                         .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { rect in
                             if rect.width > 0 && rect.height > 0 { frame = rect }

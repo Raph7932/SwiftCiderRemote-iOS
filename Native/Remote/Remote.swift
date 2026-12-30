@@ -59,6 +59,7 @@ final class Remote {
     @ObservationIgnored private var tailscale = TailscaleLaunch()
     private var expires = ContinuousClock.now
     private var stream: Task<Void, Never>?
+    private var streamID = 0
     private var refresh: Task<Void, Never>?
     private var wake: Task<Void, Never>?
     private var write: Task<Void, Never>?
@@ -206,14 +207,44 @@ final class Remote {
         else if connecting { disconnect("Pairing interrupted. Check the code on your PC.") }
         else {
             pause(keepDisplay: systemPlayer.enabled)
-            // No audio levels, event stream, path monitoring or queue
-            // thumbnails while locked. Only the private option permits reads.
+            // Background metadata polling also covers a lost feed.
             if systemPlayer.keeping { scheduleLockedRead() }
         }
     }
 
-    private func pause(keepDisplay: Bool = false) {
+    private var needsLockedLevels: Bool {
+        #if PRIVATE_PLAYER
+        return !active && paired && remembered && !offline && !denied && systemPlayer.receivingPeaks
+        #else
+        return false
+        #endif
+    }
+
+    private func resetLevels() {
         meter.reset()
+        #if PRIVATE_PLAYER
+        systemPlayer.resetPeaks()
+        #endif
+    }
+
+    private func closeFeed() {
+        streamID &+= 1
+        stream?.cancel()
+        stream = nil
+        live = false
+        eventID = 0
+        resetLevels()
+    }
+
+    func systemPlaybackEnded() {
+        guard !active else { return }
+        closeFeed()
+        wake?.cancel()
+        wake = nil
+    }
+
+    private func pause(keepDisplay: Bool = false) {
+        if !keepDisplay || !needsLockedLevels { closeFeed() }
         pathMonitor?.cancel()
         pathMonitor = nil
         routeTask?.cancel()
@@ -225,8 +256,7 @@ final class Remote {
         queueAttempts = 0
         waitingSince = nil
         generation += 1
-        for task in [stream, refresh, wake, write, deadline] { task?.cancel() }
-        stream = nil
+        for task in [refresh, wake, write, deadline] { task?.cancel() }
         refresh = nil
         wake = nil
         write = nil
@@ -249,8 +279,6 @@ final class Remote {
         lastControlMS = nil
         clock = PlaybackClock()
         resetClock = true
-        eventID = 0
-        live = false
         dirty = false
     }
 
@@ -267,18 +295,31 @@ final class Remote {
             }
         }
         reload()
+        openFeed(link)
+    }
+
+    private func openFeed(_ link: Bridge) {
+        // The helper permits one event stream per device. Keep the same feed
+        // across scene changes while invalidating foreground-only operations.
+        guard stream == nil, active || needsLockedLevels else { return }
+        streamID &+= 1
+        let token = streamID
         stream = Task {
             var retry = 0
-            while generation == id {
+            while streamID == token && !Task.isCancelled {
                 do {
                     try await link.watch(level: { sample in
-                        guard self.generation == id, !self.offline, self.state?.state == .playing else { return }
+                        guard self.streamID == token, !self.offline, self.state?.state == .playing else { return }
                         self.meter.accept(sample, at: ProcessInfo.processInfo.systemUptime)
+                        #if PRIVATE_PLAYER
+                        self.systemPlayer.acceptPeak(sample)
+                        #endif
                     }, sync: { point in
-                        guard self.generation == id, !self.offline, self.writing == nil, !self.resetClock else { return }
+                        guard self.streamID == token, self.active, !self.offline,
+                              self.writing == nil, !self.resetClock else { return }
                         self.clock.tick(point, now: ProcessInfo.processInfo.systemUptime)
                     }) { hint in
-                        guard self.generation == id else { return }
+                        guard self.streamID == token else { return }
                         self.tailscale.finish()
                         retry = 0
                         self.eventID = hint.id
@@ -286,11 +327,11 @@ final class Remote {
                         self.reload()
                     }
                 } catch LinkError.denied {
-                    if generation == id { endSession() }
+                    if streamID == token { endSession() }
                     return
                 } catch {}
-                guard generation == id else { return }
-                meter.reset()
+                guard streamID == token, !Task.isCancelled else { return }
+                resetLevels()
                 if live { live = false; reload() }
                 retry = min(4, retry + 1)
                 try? await Task.sleep(for: .milliseconds(backoff(retry)))
@@ -413,6 +454,7 @@ final class Remote {
     private var missingCoverReads = 0
     private func scheduleLockedRead() {
         guard !active, systemPlayer.keeping, paired, remembered, !offline, !denied else { return }
+        if needsLockedLevels, let bridge { openFeed(bridge) }
         let id = generation
         let session = systemPlayer.session
         let missing = state?.context == nil || (state?.currentCover != nil && state?.assets?.artwork == nil)
@@ -479,7 +521,7 @@ final class Remote {
                     let keys = Set(lastPage?.items.compactMap(\.cover) ?? [])
                     if thumbnails.count > 32 { thumbnails = thumbnails.filter { keys.contains($0.key) } }
                 }
-                if fresh.state != .playing || fresh.context != state?.context { meter.reset() }
+                if fresh.state != .playing || fresh.context != state?.context { resetLevels() }
                 state = fresh
                 if writing == nil {
                     awaitingTrack = false
@@ -587,6 +629,7 @@ final class Remote {
                 checkedAt = Date()
                 if !input.isVolume || fresh.context != state?.context { clock = PlaybackClock() }
                 updateCover(fresh)
+                if fresh.state != .playing || fresh.context != state?.context { resetLevels() }
                 state = fresh
                 publishSystemState()
             } catch LinkError.denied {
@@ -647,7 +690,7 @@ final class Remote {
                     phone.sample()
                     guard phone.destination == destination else { throw PhoneHandoffError("Apple Music changed. Cider is paused.") }
                     state = last
-                    meter.reset()
+                    resetLevels()
                     systemPlayer.yieldToMusic()
                     try await phone.receive(point, from: destination, valid: valid)
                     return point

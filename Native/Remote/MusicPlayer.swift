@@ -1,3 +1,4 @@
+import AVFoundation
 import SwiftUI
 
 struct MusicPlayer: View {
@@ -224,66 +225,78 @@ struct MusicPlayer: View {
         return .asymmetric(insertion: .opacity.combined(with: move), removal: .opacity)
     }
 
-    // One mounted player across every style. Moving the cover or revealing
-    // lyrics must not restart the loop or briefly install a second player.
+    @State private var padMirror = FilmMirror()
+
+    // Keep still and animated covers independently fitted. A square poster
+    // behind a portrait film otherwise picks up hard edges while buffering.
     private func padArtwork(_ layout: PadLayout) -> some View {
         let style = layout.style
-        let portrait = layout.canvas.height >= layout.canvas.width
-        let useTall = style.edgeArtwork && portrait
+        let useTall = style.edgeArtwork && layout.canvas.height >= layout.canvas.width
         let url = motion.flatMap { useTall ? $0 : (state.squareCover ?? $0) }
-        let aspect: CGFloat = url != nil && url != state.squareCover ? 0.75 : 1
-        let rect = layout.artwork(aspect: aspect)
-        let image = remote.preview?.cover.flatMap { remote.thumbnails[$0] } ?? remote.artwork
-        let radius = style.edgeArtwork ? 0 : rect.width * (style == .minimal ? 0.027 : 0.018)
-        let shade: Double = style.edgeArtwork ? 0 : (style == .classic || style == .one ? 0.18 : 0.38)
-        return ZStack {
-            if let image {
-                Image(uiImage: image).resizable().scaledToFit()
-                    .id(ObjectIdentifier(image)).transition(.opacity)
-            } else {
-                Image(systemName: "music.note").resizable().scaledToFit()
-                    .scaleEffect(0.30).foregroundStyle(.secondary)
+        let movie = layout.artwork(aspect: url != nil && url != state.squareCover ? 0.75 : 1)
+        let poster = layout.artwork(aspect: 1)
+        let preview = remote.preview
+        let image = preview?.cover.flatMap { remote.thumbnails[$0] } ?? remote.artwork
+        let source = padMirror.source
+        let live = source != nil && source?.url == url && preview == nil
+        return ZStack(alignment: .topLeading) {
+            if !opaque {
+                padWash(layout, behind: live ? movie : poster, source: live ? source : nil)
             }
+            Group {
+                if let image {
+                    Image(uiImage: image).resizable().scaledToFit()
+                        .id(ObjectIdentifier(image)).transition(.opacity)
+                } else {
+                    Image(systemName: "music.note").resizable().scaledToFit()
+                        .scaleEffect(0.30).foregroundStyle(.secondary)
+                }
+            }
+            .modifier(PadArtworkEdges(layout: layout, rect: poster, opaque: opaque))
+            .opacity(live ? 0 : 1)
             if let url {
-                MotionCover(url: url, playing: playing && active && remote.preview == nil,
-                            onDisplay: { _ in }, aspectFit: true)
+                MotionCover(url: url, playing: playing && active && preview == nil,
+                            onDisplay: { _ in }, aspectFit: true, mirror: padMirror)
                     .id(url)
-                    .opacity(remote.preview == nil ? 1 : 0)
+                    .modifier(PadArtworkEdges(layout: layout, rect: movie, opaque: opaque))
+                    .opacity(preview == nil ? 1 : 0)
                     .transition(.opacity)
             }
         }
-        .frame(width: rect.width, height: rect.height)
-        .clipShape(.rect(cornerRadius: radius, style: .continuous))
-        .mask { padFade(rect, layout: layout) }
-        .shadow(color: .black.opacity(shade), radius: rect.width * 0.056, y: rect.width * 0.031)
-        .position(x: rect.midX, y: rect.midY)
+        .frame(width: layout.canvas.width, height: layout.canvas.height)
+        .clipped()
         .animation(reduce ? nil : .easeInOut(duration: 0.32), value: image.map(ObjectIdentifier.init))
+        .animation(reduce ? nil : .easeInOut(duration: 0.32), value: live)
         .animation(fade, value: url)
         .allowsHitTesting(false).accessibilityHidden(true)
     }
 
-    // Feather only edges exposed to the mesh. With a fitted image in a
-    // short or narrow stage, that includes the top as well as the bottom.
-    private func padFade(_ rect: CGRect, layout: PadLayout) -> some View {
-        let soft = layout.style.edgeArtwork
-        let left = soft && rect.minX > 1
-        let right = soft && rect.maxX < layout.canvas.maxX - 1
-        let top = soft && rect.minY > 1
-        let bottom = soft && rect.maxY < layout.canvas.maxY - 1
-        return LinearGradient(stops: [
-            .init(color: left ? .clear : .white, location: 0),
-            .init(color: .white, location: 0.13),
-            .init(color: .white, location: 0.87),
-            .init(color: right ? .clear : .white, location: 1)
-        ], startPoint: .leading, endPoint: .trailing)
-        .mask {
-            LinearGradient(stops: [
-                .init(color: top ? .clear : .white, location: 0),
-                .init(color: .white, location: 0.11),
-                .init(color: .white, location: 0.89),
-                .init(color: bottom ? .clear : .white, location: 1)
-            ], startPoint: .top, endPoint: .bottom)
+    private func padWash(_ layout: PadLayout, behind rect: CGRect,
+                         source: (url: URL, player: AVPlayer)?) -> some View {
+        ZStack {
+            if let wash = remote.cover?.wash {
+                Image(uiImage: wash).resizable()
+                    .id(remote.cover?.id).transition(.opacity)
+            }
+            if layout.style.edgeArtwork, let source {
+                FilmWash(player: source.player, playing: playing && active)
+                    .id(ObjectIdentifier(source.player))
+                    .transition(.opacity)
+            }
         }
+        .slot(layout.washFrame(behind: rect))
+        .opacity(layout.style.edgeArtwork ? 0.94 : 0.25)
+        .overlay {
+            if layout.split || layout.stacked {
+                LinearGradient(stops: [
+                    .init(color: .clear, location: 0.30),
+                    .init(color: .black.opacity(0.18), location: 0.50),
+                    .init(color: .black.opacity(0.44), location: 0.78)
+                ], startPoint: layout.split ? .leading : .top,
+                   endPoint: layout.split ? .trailing : .bottom)
+            }
+        }
+        .animation(reduce ? nil : .easeInOut(duration: 0.52), value: remote.cover?.id)
     }
 
     private func oneControls(_ layout: PadLayout) -> some View {
@@ -487,7 +500,7 @@ struct MusicPlayer: View {
             }
             Spacer(minLength: 0)
             padSong
-                .frame(maxWidth: classic ? layout.railWidth * 0.40 : 390)
+                .frame(maxWidth: layout.railWidth * (classic ? 0.40 : 0.49))
 
             Spacer(minLength: 0)
             if classic {
@@ -919,6 +932,65 @@ private struct PlayerTravel: GeometryEffect {
             ? PlayerLanding.position(from: release, to: destination, elapsed: elapsed)
             : offset
         return ProjectionTransform(CGAffineTransform(translationX: 0, y: y))
+    }
+}
+
+// A soft material band bridges the sharp centre and the full-window wash.
+// Keep the player mounted as the exposed sides change with the panel.
+private struct PadArtworkEdges: ViewModifier {
+    let layout: PadLayout
+    let rect: CGRect
+    let opaque: Bool
+
+    func body(content: Content) -> some View {
+        let style = layout.style
+        let soft = style.edgeArtwork && !opaque
+        let radius = style.edgeArtwork ? 0 : rect.width * (style == .minimal ? 0.027 : 0.018)
+        let shade: Double = style.edgeArtwork ? 0 : (style == .classic || style == .one ? 0.18 : 0.38)
+        content
+            .frame(width: rect.width, height: rect.height)
+            .clipShape(.rect(cornerRadius: radius, style: .continuous))
+            .overlay {
+                if soft {
+                    Rectangle().fill(.ultraThinMaterial)
+                        .mask {
+                            ZStack {
+                                Color.white
+                                feather(band: 0.19).blendMode(.destinationOut)
+                            }
+                            .compositingGroup()
+                        }
+                }
+            }
+            .mask {
+                if soft { feather(band: 0.14) } else { Color.white }
+            }
+            .shadow(color: .black.opacity(shade), radius: rect.width * 0.056, y: rect.width * 0.031)
+            .position(x: rect.midX, y: rect.midY)
+    }
+
+    private func feather(band: CGFloat) -> some View {
+        // Only fade edges facing empty space or the panel. A fitted side
+        // touching the display stays sharp right up to its last pixel.
+        ramp(first: rect.minX, last: layout.canvas.maxX - rect.maxX, band: band, horizontal: true)
+            .mask {
+                ramp(first: rect.minY, last: layout.canvas.maxY - rect.maxY, band: band, horizontal: false)
+            }
+    }
+
+    private func ramp(first: CGFloat, last: CGFloat, band: CGFloat, horizontal: Bool) -> LinearGradient {
+        let start = min(1, max(0, Double(first)))
+        let end = min(1, max(0, Double(last)))
+        return LinearGradient(stops: [
+            .init(color: .white.opacity(1 - start), location: 0),
+            .init(color: .white.opacity(1 - 0.84 * start), location: band * 0.25),
+            .init(color: .white.opacity(1 - 0.16 * start), location: band * 0.75),
+            .init(color: .white, location: band),
+            .init(color: .white, location: 1 - band),
+            .init(color: .white.opacity(1 - 0.16 * end), location: 1 - band * 0.75),
+            .init(color: .white.opacity(1 - 0.84 * end), location: 1 - band * 0.25),
+            .init(color: .white.opacity(1 - end), location: 1)
+        ], startPoint: horizontal ? .leading : .top, endPoint: horizontal ? .trailing : .bottom)
     }
 }
 

@@ -41,7 +41,11 @@ struct CoverArt: @unchecked Sendable {
     // blur of the animated mesh on every frame of an interactive transition.
     private static let renderer = CIContext(options: [.cacheIntermediates: false])
     private static func backdrop(_ raster: CGImage) -> UIImage? {
-        let source = CIImage(cgImage: raster)
+        backdrop(CIImage(cgImage: raster))
+    }
+
+    static func backdrop(_ source: CIImage) -> UIImage? {
+        guard source.extent.width > 0, source.extent.height > 0 else { return nil }
         let scale = 80 / max(1, source.extent.width)
         let small = source.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         let blurred = small.clampedToExtent().applyingGaussianBlur(sigma: 9)

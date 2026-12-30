@@ -1,5 +1,54 @@
 import AVFoundation
+import CoreImage
 import SwiftUI
+
+// Share the ready player's decoded frames with the wash, without ever
+// inserting another video surface or opening a second stream.
+@MainActor @Observable
+final class FilmMirror {
+    var source: (url: URL, player: AVPlayer)?
+}
+
+struct FilmWash: View {
+    let player: AVPlayer
+    let playing: Bool
+    @State private var wash: UIImage?
+
+    var body: some View {
+        Color.clear
+            .overlay {
+                if let wash {
+                    Image(uiImage: wash).resizable()
+                        .id(ObjectIdentifier(wash))
+                        .transition(.opacity)
+                }
+            }
+            .task(id: playing) {
+                guard playing, let item = player.currentItem else { return }
+                let output = AVPlayerItemVideoOutput(pixelBufferAttributes: nil)
+                output.suppressesPlayerRendering = false
+                item.add(output)
+                defer { item.remove(output) }
+                // The sharp layer runs at the original frame rate. Render only
+                // tiny colour samples, with no backlog if the device is busy.
+                while !Task.isCancelled, player.currentItem === item {
+                    let time = item.currentTime()
+                    if time.isNumeric, output.hasNewPixelBuffer(forItemTime: time),
+                       let buffer = output.copyPixelBuffer(forItemTime: time, itemTimeForDisplay: nil) {
+                        let frame = CIImage(cvPixelBuffer: buffer)
+                        let small = await Task.detached(priority: .utility) {
+                            CoverArt.backdrop(frame)
+                        }.value
+                        guard !Task.isCancelled, player.currentItem === item else { return }
+                        if let small {
+                            withAnimation(.linear(duration: 0.12)) { wash = small }
+                        }
+                    }
+                    do { try await Task.sleep(for: .milliseconds(115)) } catch { return }
+                }
+            }
+    }
+}
 
 // Official editorial artwork only. A still stays underneath while preparing,
 // during network failures and for albums that have no motion asset.
@@ -8,9 +57,11 @@ struct MotionCover: UIViewRepresentable {
     let playing: Bool
     let onDisplay: (Bool) -> Void
     var aspectFit = false
+    var mirror: FilmMirror? = nil
 
     func makeUIView(context: Context) -> CoverLayer {
         let view = CoverLayer()
+        view.mirror = mirror
         view.setPlaying(playing)
         view.prepare(url, aspectFit: aspectFit, onDisplay: onDisplay)
         return view
@@ -30,6 +81,7 @@ struct MotionCover: UIViewRepresentable {
         private var loading: Task<Void, Never>?
         private var end: NSObjectProtocol?
         private var ready: NSKeyValueObservation?
+        weak var mirror: FilmMirror?
 
         private var playing = false
 
@@ -61,7 +113,12 @@ struct MotionCover: UIViewRepresentable {
                     player.actionAtItemEnd = .none
                     self.ready = self.surface.observe(\.isReadyForDisplay, options: [.new]) { [weak self] _, _ in
                         Task { @MainActor in
-                            guard let self, self.surface.player != nil else { return }
+                            guard let self, let current = self.surface.player else { return }
+                            if self.surface.isReadyForDisplay {
+                                self.mirror?.source = (url, current)
+                            } else if self.mirror?.source?.player === current {
+                                self.mirror?.source = nil
+                            }
                             onDisplay(self.surface.isReadyForDisplay)
                             UIView.animate(withDuration: UIAccessibility.isReduceMotionEnabled ? 0 : 0.32,
                                            delay: 0, options: [.beginFromCurrentState, .curveEaseInOut]) {
@@ -88,6 +145,11 @@ struct MotionCover: UIViewRepresentable {
             playing = false
             loading?.cancel()
             ready?.invalidate()
+            if let mirror, let current = surface.player {
+                Task { @MainActor in
+                    if mirror.source?.player === current { mirror.source = nil }
+                }
+            }
             if let end { NotificationCenter.default.removeObserver(end) }
             surface.player?.pause()
             surface.player?.replaceCurrentItem(with: nil)

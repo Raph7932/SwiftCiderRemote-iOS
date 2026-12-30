@@ -37,6 +37,22 @@ final class SystemPlayer {
     let phoneVolume = PhoneVolume()
     var testingWaveform = false
     private var silentPlayer: AVAudioPlayer?
+    private var peakPlayer: MutedPeakPlayer?
+    @ObservationIgnored private weak var owner: Remote?
+    private static let waveformKey = "liveLockScreenWaveform"
+    private(set) var liveWaveform = UserDefaults.standard.object(forKey: SystemPlayer.waveformKey) as? Bool ?? true
+
+    var receivingPeaks: Bool { keeping && peakPlayer != nil }
+
+    func acceptPeak(_ peak: UInt8) { peakPlayer?.accept(peak) }
+    func resetPeaks() { peakPlayer?.reset() }
+
+    func setLiveWaveform(_ value: Bool) {
+        guard liveWaveform != value else { return }
+        liveWaveform = value
+        UserDefaults.standard.set(value, forKey: Self.waveformKey)
+        if keeping && !startOutput() { stop("Couldn't switch audio output") }
+    }
     private(set) var automatic = LockScreenStartup.automatic(in: .standard)
     private var retryAfter: TimeInterval = 0
 
@@ -264,8 +280,9 @@ final class SystemPlayer {
         keeping = false
         #if PRIVATE_PLAYER
         phoneVolume.detach()
-        silentPlayer?.stop()
-        silentPlayer = nil
+        stopOutput()
+        owner?.systemPlaybackEnded()
+        owner = nil
         #endif
         cue?.stop()
         cue = nil
@@ -287,17 +304,35 @@ final class SystemPlayer {
     }
 
     #if PRIVATE_PLAYER
-    // Only compiled for the private device test. Zero-valued PCM samples,
-    // independent of the PC stream. Only a foreground check can restart it.
+    private func stopOutput() {
+        peakPlayer?.stop()
+        peakPlayer = nil
+        silentPlayer?.stop()
+        silentPlayer = nil
+    }
+
+    private func startOutput() -> Bool {
+        stopOutput()
+        if liveWaveform, let player = MutedPeakPlayer() {
+            peakPlayer = player
+            return true
+        }
+        // Keep controls and cover art available even on a route that can't
+        // start a muted audio queue. This fallback only contains zero samples.
+        guard let player = try? AVAudioPlayer(data: PrivatePlayerAudio.silence()) else { return false }
+        player.numberOfLoops = -1
+        player.volume = 0
+        guard player.prepareToPlay(), player.play() else { return false }
+        silentPlayer = player
+        return true
+    }
+
     func keepActive(_ remote: Remote) {
         guard enabled, !keeping, remote.pairedLink != nil, let state = remote.state else { return }
         do {
-            let audio = AVAudioSession.sharedInstance()
-            try audio.setActive(true)
-            let player = try AVAudioPlayer(data: PrivatePlayerAudio.silence())
-            player.numberOfLoops = -1
-            guard player.prepareToPlay(), player.play() else { stop("Couldn’t start audio"); return }
-            silentPlayer = player
+            try AVAudioSession.sharedInstance().setActive(true)
+            guard startOutput() else { stop("Couldn't start audio"); return }
+            owner = remote
             keeping = true
             phoneVolume.attach(remote)
             status = "Listening for controls"
@@ -305,7 +340,14 @@ final class SystemPlayer {
         } catch { stop("Audio session unavailable") }
     }
 
-    var loopRunning: Bool { silentPlayer?.isPlaying == true }
+    var loopRunning: Bool { peakPlayer?.running ?? (silentPlayer?.isPlaying == true) }
+
+    func waveformStatus(_ remote: Remote) -> String {
+        guard peakPlayer != nil else { return "Unavailable on this output" }
+        guard loopRunning else { return "Stopped" }
+        if remote.state?.state != .playing { return "Paused" }
+        return remote.meter.fresh(at: ProcessInfo.processInfo.systemUptime) ? "Live · 0% volume" : "Waiting for PC levels"
+    }
     #endif
 
     // Explicit one-shot diagnostic.
@@ -360,6 +402,12 @@ struct LockScreenSettings: View {
                                          remote.state?.state == .stopped || remote.writing != nil))
             #endif
             #if PRIVATE_PLAYER
+            if player.automatic {
+                Toggle(isOn: Binding(get: { player.liveWaveform }, set: { player.setLiveWaveform($0) })) {
+                    Label("Live waveform", systemImage: "waveform.path")
+                }
+                .tint(.pink)
+            }
             WaveformTestButton(remote: remote)
             #endif
             if player.enabled || player.status != "Off" {
@@ -369,7 +417,11 @@ struct LockScreenSettings: View {
                 #if PRIVATE_PLAYER
                 if player.keeping {
                     TimelineView(.periodic(from: .now, by: 1)) { _ in
-                        LabeledContent("Local audio", value: player.loopRunning ? "Running silently" : "Stopped")
+                        if player.liveWaveform {
+                            LabeledContent("Waveform", value: player.waveformStatus(remote))
+                        } else {
+                            LabeledContent("Local audio", value: player.loopRunning ? "Running silently" : "Stopped")
+                        }
                     }
                 }
                 #endif
@@ -384,7 +436,7 @@ struct LockScreenSettings: View {
             }
         } footer: {
             #if PRIVATE_PLAYER
-            Text("Starts automatically when Swift Cider connects to a song on your PC and other local audio stops. Uses silent audio and battery to keep controls and artwork available while locked. Tap the cover on the Lock Screen to expand it. Your device chooses whether to animate it.")
+            Text("Live waveform uses Cider’s volume levels to drive a silent signal on this device. It keeps a connection to your PC while locked and may use extra data and battery. Tap the cover on the Lock Screen to expand it.")
             #else
             Text("For this session only. iOS may show the song and artwork while locked and pause other audio. Music stays on your PC. Controls may go idle while locked.")
             #endif

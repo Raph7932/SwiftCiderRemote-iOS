@@ -257,10 +257,10 @@ struct LyricsView: View {
                                 .foregroundStyle(.white)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .scaleEffect(distance == 0 || reduce || !lyrics.timed ? 1 : 0.965, anchor: .leading)
-                                .opacity(!lyrics.timed || selected ? 1 : follow ? 0.37 : 0.76)
+                                .opacity(!lyrics.timed || selected || !line.spans.isEmpty ? 1 : follow ? 0.40 : 0.76)
                                 .blur(radius: reduce || !follow || !lyrics.timed ? 0 : min(3.4, Double(distance) * 1.45))
                                 .animation(reduce ? nil : .smooth(duration: 0.36), value: focus)
-                                .animation(reduce ? nil : .smooth(duration: 0.17), value: selected)
+                                .animation(reduce ? nil : .smooth(duration: selected ? 0.16 : 0.38), value: selected)
                                 .accessibilityAddTraits(selected ? .isSelected : [])
                                 .id(index)
                         }
@@ -295,7 +295,7 @@ struct LyricsView: View {
             .background {
                 // Only invalidate the scrolling view on a line boundary.
                 // Each active line runs its own display-linked word sweep.
-                TimelineView(.animation(minimumInterval: 1.0 / 30, paused: stopped || !lyrics.timed)) { _ in
+                TimelineView(.animation(paused: stopped || !lyrics.timed)) { _ in
                     let time = lyricTime
                     let rows = lyrics.activeLines(at: time)
                     // Start moving the page ahead of the next vocal. Only
@@ -350,10 +350,14 @@ struct LyricsView: View {
     }
 
     @ViewBuilder private func lineView(_ line: Lyrics.Line, selected: Bool) -> some View {
-        if selected, !line.spans.isEmpty {
+        // Keep the same shaped Text when a line gains or loses focus. Only
+        // the active rows request display ticks or read the playback clock.
+        if lyrics?.timed == true, !line.spans.isEmpty {
             let text = timedText(line)
-            TimelineView(.animation(paused: stopped)) { _ in
-                text.textRenderer(WordSweep(time: lyricTime ?? -1, reduce: reduce))
+            TimelineView(.animation(paused: stopped || !selected)) { _ in
+                text.textRenderer(WordSweep(time: selected ? (lyricTime ?? -1) : .infinity,
+                                            reduce: reduce, emphasis: selected ? 1 : 0,
+                                            dim: follow ? 0.40 : 0.76))
             }
         } else {
             Text(verbatim: line.text)
@@ -365,7 +369,7 @@ struct LyricsView: View {
         var output = Text(verbatim: "")
         for (word, range) in line.spans {
             let gap = Text(verbatim: String(line.text[next..<range.lowerBound]))
-            let timed = Text(verbatim: String(line.text[range])).customAttribute(Interval(start: word.start, end: word.end))
+            let timed = Text(verbatim: String(line.text[range])).customAttribute(Interval(id: word.index, start: word.start, end: word.end))
             output = Text("\(output)\(gap)\(timed)")
             next = range.upperBound
         }
@@ -375,36 +379,81 @@ struct LyricsView: View {
 }
 
 private struct Interval: TextAttribute {
+    let id: Int
     let start, end: Double
 }
 
 private struct WordSweep: TextRenderer {
     let time: Double
     let reduce: Bool
+    var emphasis: Double
+    var dim: Double
+
+    // Only the row's focus animates implicitly. Syllable progress follows
+    // the display clock directly, including when seeking backwards.
+    var animatableData: AnimatablePair<Double, Double> {
+        get { AnimatablePair(emphasis, dim) }
+        set { emphasis = newValue.first; dim = newValue.second }
+    }
+
+    var displayPadding: EdgeInsets {
+        EdgeInsets(top: 18, leading: 14, bottom: 14, trailing: 14)
+    }
 
     func draw(layout: Text.Layout, in context: inout GraphicsContext) {
-        for line in layout {
-            for run in line {
-                guard let word = run[Interval.self], word.end > word.start else {
-                    context.draw(run)
-                    continue
-                }
-                let fraction = min(1, max(0, (time - word.start) / (word.end - word.start)))
-                var layer = context
-                if fraction < 1 {
-                    var base = context
-                    base.opacity = time >= word.start && !reduce ? 0.52 : 0.36
-                    base.draw(run)
-                    if time < word.start { continue }
-                    if !reduce {
-                        let box = run.typographicBounds.rect
-                        layer.clip(to: Path(CGRect(x: box.minX, y: box.minY - 5,
-                                                   width: box.width * fraction, height: box.height + 10)))
-                        layer.addFilter(.shadow(color: .white.opacity(0.65), radius: 4))
-                        layer.translateBy(x: 0, y: -1.5 * sin(.pi * fraction))
+        if emphasis <= 0 {
+            var idle = context
+            idle.opacity *= dim
+            for line in layout { idle.draw(line) }
+            return
+        }
+        let bright = dim + (1 - dim) * emphasis
+        // The same syllable can span multiple runs after shaping or wrapping.
+        // Measure only the ones currently being sung.
+        var widths: [Int: CGFloat] = [:]
+        if !reduce {
+            for line in layout {
+                for run in line {
+                    if let word = run[Interval.self], time > word.start, time < word.end {
+                        widths[word.id, default: 0] += run.typographicBounds.rect.width
                     }
                 }
-                layer.draw(run)
+            }
+        }
+        var offsets: [Int: CGFloat] = [:]
+        for line in layout {
+            for run in line {
+                var layer = context
+                guard let word = run[Interval.self] else {
+                    layer.opacity *= bright
+                    layer.draw(run)
+                    continue
+                }
+                let effect = LyricSweep(time: time, start: word.start, end: word.end, reduceMotion: reduce)
+                guard effect.progress > 0, effect.progress < 1, let width = widths[word.id], width > 0 else {
+                    layer.opacity *= effect.progress >= 1 ? bright : dim
+                    layer.draw(run)
+                    continue
+                }
+                let box = run.typographicBounds.rect
+                let mask = effect.mask(bounds: box, total: width, offset: offsets[word.id, default: 0],
+                                       rtl: run.layoutDirection == .rightToLeft)
+                offsets[word.id, default: 0] += box.width
+                let rise = box.height * CGFloat(effect.lift * emphasis)
+                let scale = 1 + CGFloat((effect.scale - 1) * emphasis)
+                layer.translateBy(x: box.midX, y: box.midY - rise)
+                layer.scaleBy(x: scale, y: scale)
+                layer.translateBy(x: -box.midX, y: -box.midY)
+                // Draw a single moving glyph layer. Its alpha passes smoothly
+                // from the lit text to the dim text without a second baseline.
+                layer.clipToLayer { alpha in
+                    let ramp = Gradient(colors: [.white.opacity(bright), .white.opacity(dim)])
+                    alpha.fill(Path(box.insetBy(dx: -16, dy: -16)),
+                               with: .linearGradient(ramp, startPoint: mask.from, endPoint: mask.to))
+                }
+                layer.addFilter(.shadow(color: .white.opacity(effect.glow * emphasis),
+                                        radius: min(8, box.height * 0.15)))
+                layer.draw(run, options: .disablesSubpixelQuantization)
             }
         }
     }

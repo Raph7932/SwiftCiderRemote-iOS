@@ -46,7 +46,7 @@ struct LibraryScreen: View {
                     results(.recent)
                 }
             }
-            .frame(maxWidth: 860)
+            .frame(maxWidth: .infinity)
             .navigationTitle(page == .home ? "Home" : page == .new ? "New" : searchMode ? "Search" : "Library")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
@@ -61,10 +61,9 @@ struct LibraryScreen: View {
             .navigationDestination(for: LibraryRoute.self) { route in
                 switch route {
                 case .category(let category):
-                    results(category, route: route).frame(maxWidth: 860).navigationTitle(category.title)
+                    results(category, route: route).navigationTitle(category.title)
                 case .chart(let kind, let genre):
                     results(kind, route: route, source: .catalogue, genre: genre)
-                        .frame(maxWidth: 860)
                         .navigationTitle("Top \(kind.title)")
                 case .collection(let item, let source):
                     detail(item, route: route, source: source)
@@ -209,7 +208,6 @@ private struct LibraryDetail: View {
                            onArtwork: { artwork = $0 }, onTitleVisibility: { collapsed = !$0 })
                 .id(query)
         }
-        .frame(maxWidth: 860)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background {
             // Own the entire destination from frame one, even before a cover
@@ -270,12 +268,22 @@ private struct LibraryResults: View {
     @State private var lastHomeLoad: TimeInterval?
     private var featured: Bool { query.source == .featured }
     private var playlists: Bool { collection == nil && query.kind == .playlists && query.source == .library && query.term.isEmpty }
+    @Environment(\.horizontalSizeClass) private var horizontalSize
+    @Environment(\.dynamicTypeSize) private var typeSize
+    private var roomForColumns: Bool {
+        UIDevice.current.userInterfaceIdiom == .pad && horizontalSize == .regular && !typeSize.isAccessibilitySize
+    }
     private var grid: Bool {
         (collection?.kind == .artists && !query.top) || (collection == nil && [.albums, .recent].contains(query.kind))
     }
     private var columns: [GridItem] {
-        [grid ? GridItem(.adaptive(minimum: 136, maximum: 230), spacing: 16,
-                         alignment: .topLeading) : GridItem(.flexible())]
+        if grid {
+            return [GridItem(.adaptive(minimum: 136, maximum: 230), spacing: 16, alignment: .topLeading)]
+        }
+        if roomForColumns {
+            return [GridItem(.adaptive(minimum: 380), spacing: 30, alignment: .leading)]
+        }
+        return [GridItem(.flexible())]
     }
 
     private func canSend(_ action: String) -> Bool {
@@ -381,7 +389,7 @@ private struct LibraryResults: View {
     }
 
     private var shortcuts: some View {
-        VStack(spacing: 0) {
+        LazyVGrid(columns: [GridItem(roomForColumns ? .adaptive(minimum: 270) : .flexible(), spacing: 28)], spacing: 0) {
             ForEach([LibraryCategory.playlists, .artists, .albums, .songs], id: \.self) { category in
                 NavigationLink(value: LibraryRoute.category(category)) {
                     HStack(spacing: 14) {
@@ -392,7 +400,7 @@ private struct LibraryResults: View {
                         Image(systemName: "chevron.right").font(.footnote.bold()).foregroundStyle(.secondary)
                     }.frame(minHeight: 51).contentShape(Rectangle())
                 }.buttonStyle(.plain)
-                Divider().padding(.leading, 40)
+                    .overlay(alignment: .bottom) { Divider().padding(.leading, 40) }
             }
         }
     }
@@ -611,6 +619,8 @@ private struct LibraryResults: View {
             selectionButton(row, shuffle: false)
             selectionButton(row, shuffle: true)
         }.buttonStyle(.glassProminent)
+            .frame(maxWidth: 580)
+            .frame(maxWidth: .infinity)
             .tint(collection == nil ? Color.pink : Color.white.opacity(0.19))
             .foregroundStyle(.white)
             .controlSize(.large)
