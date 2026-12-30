@@ -38,7 +38,7 @@ struct PadLayout {
         leadingGap = max(22, leading + 14)
         trailingGap = max(22, trailing + 14)
         let safeWidth = w - leadingGap - trailingGap
-        railWidth = style == .classic ? safeWidth : min(safeWidth, max(790, w * 0.60))
+        railWidth = style == .classic ? safeWidth : min(safeWidth, max(790, safeWidth * 0.86))
         let footer = bottomGap + (style == .classic ? 122 : (style.floatingControls ? 56 : 70))
         let margin = min(24, w * 0.017)
 
@@ -69,7 +69,7 @@ struct PadLayout {
         let deck = max(158, min(238, sh * 0.25))
         controlsHeight = deck
         // Leave the lower right cluster clear, even in a narrow floating window.
-        let songWidth = min(490, sw - 2 * max(leadingGap, trailingGap))
+        let songWidth = min(max(490, sw * 0.54), sw - 2 * max(leadingGap, trailingGap))
         let lift = !stacked && !split && (w - songWidth) / 2 < trailingGap + 156
         let gap = stacked ? 10 : bottomGap + (lift ? 58 : 0)
         songFrame = CGRect(x: stage.midX - songWidth / 2, y: sh - gap - 60, width: songWidth, height: 60)
@@ -102,5 +102,14 @@ struct PadLayout {
         let width = height * ratio
         let y = style == .one ? controlsFrame.minY - (side + height) / 2 : stage.midY - height / 2
         return CGRect(x: stage.midX - width / 2, y: y, width: width, height: height)
+    }
+
+    // Stretch only the blurred layer. Keep its centre aligned with the
+    // artwork when the stage moves beside lyrics or above the queue.
+    func washFrame(behind art: CGRect) -> CGRect {
+        let halfWidth = max(art.midX, canvas.maxX - art.midX)
+        let halfHeight = max(art.midY, canvas.maxY - art.midY)
+        return CGRect(x: art.midX - halfWidth, y: art.midY - halfHeight,
+                      width: 2 * halfWidth, height: 2 * halfHeight)
     }
 }

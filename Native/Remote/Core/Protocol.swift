@@ -165,6 +165,7 @@ struct PlaybackClock {
     private var rate = 0.0
     private var context: String?
     private var correction = 0.0
+    private var correctionInterval = 0.4
     private var synced = -Double.infinity
     private(set) var transit = 0.0
 
@@ -173,7 +174,9 @@ struct PlaybackClock {
     func position(at now: Double, duration: Double?) -> Double? {
         guard let base else { return nil }
         let elapsed = min(10, max(0, now - at))
-        let value = base + elapsed * rate + correction * min(1, elapsed / 0.4)
+        let portion = min(1, elapsed / correctionInterval)
+        let eased = portion * portion * (3 - 2 * portion)
+        let value = base + elapsed * rate + correction * eased
         return min(duration ?? 86400, max(0, value))
     }
 
@@ -212,8 +215,10 @@ struct PlaybackClock {
     private mutating func align(_ target: Double, now: Double, speed: Double, continuous: Bool) {
         let current = position(at: now, duration: nil) ?? target
         let error = target - current
-        // Ease minor jitter. A real seek or a track change must take effect immediately.
-        correction = continuous && abs(error) < min(0.095, speed * 0.25) ? error : 0
+        // Blend late network ticks into the syllable sweep. Even a trailing
+        // tick must never reverse the highlight. A seek still lands at once.
+        correction = continuous && abs(error) < min(0.26, speed * 0.26) ? error : 0
+        correctionInterval = speed > 0 ? max(0.32, 4 * abs(correction) / speed) : 0.4
         base = target - correction
         at = now
         rate = speed
