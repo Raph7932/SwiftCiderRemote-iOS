@@ -35,6 +35,7 @@ final class SystemPlayer {
     private(set) var keeping = false
     #if PRIVATE_PLAYER
     let phoneVolume = PhoneVolume()
+    var testingWaveform = false
     private var silentPlayer: AVAudioPlayer?
     private(set) var automatic = LockScreenStartup.automatic(in: .standard)
     private var retryAfter: TimeInterval = 0
@@ -54,6 +55,7 @@ final class SystemPlayer {
     }
 
     func startIfReady(_ remote: Remote) {
+        guard !testingWaveform else { return }
         if remote.state?.state == .playing { yieldedToMusic = false }
         guard !yieldedToMusic, automatic, !enabled, ProcessInfo.processInfo.systemUptime >= retryAfter else { return }
         let audio = AVAudioSession.sharedInstance()
@@ -356,6 +358,9 @@ struct LockScreenSettings: View {
             .tint(.pink)
             .disabled(!player.enabled && (remote.pairedLink == nil || remote.state?.context == nil ||
                                          remote.state?.state == .stopped || remote.writing != nil))
+            #endif
+            #if PRIVATE_PLAYER
+            WaveformTestButton(remote: remote)
             #endif
             if player.enabled || player.status != "Off" {
                 LabeledContent("Now Playing", value: player.status)

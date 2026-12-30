@@ -36,7 +36,11 @@ private struct Root: View {
             if value == .background { opening = true }
             if value == .active {
                 remote.restore()
+                #if PRIVATE_PLAYER
+                if opening && !remote.systemPlayer.testingWaveform { remote.checkTailscaleOnOpen() }
+                #else
                 if opening { remote.checkTailscaleOnOpen() }
+                #endif
                 opening = false
             }
         }
@@ -140,6 +144,9 @@ private struct PairScreen: View {
                         Text("Connect this device and your PC to Tailscale. Choose Pair device on the PC. Use a new code for each iPhone or iPad.")
                             .font(.footnote).foregroundStyle(.secondary)
                         HandoffButton(remote: remote).buttonStyle(.glass)
+                        #if PRIVATE_PLAYER
+                        WaveformTestButton(remote: remote).buttonStyle(.glass)
+                        #endif
                         if remote.storageIssue {
                             Button("Retry Keychain") { remote.restore() }
                             Button("Clear saved PC", role: .destructive) { remote.forget() }
