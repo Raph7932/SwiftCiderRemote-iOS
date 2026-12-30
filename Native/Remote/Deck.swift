@@ -342,8 +342,6 @@ struct MiniPlayer: View {
         .padding(.leading, layout.leading)
         .padding(.trailing, layout.trailing)
         .onChange(of: compact, initial: true) { _, value in placementChanged?(value) }
-        .background {
-            if placement == nil { Capsule().fill(.ultraThinMaterial) }
-        }
+        .glassEffect(placement == nil ? .regular : .identity, in: Capsule())
     }
 }

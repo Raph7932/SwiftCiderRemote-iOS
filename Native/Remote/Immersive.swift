@@ -76,6 +76,8 @@ struct Immersive: View {
                     .sheet(isPresented: $playerInfo) { connectionPanel }
             }
         }
+        .statusBarHidden(playerOpen && UIDevice.current.userInterfaceIdiom == .pad &&
+                         !playerInfo && !playerSound)
         .onPreferenceChange(CollectionVisible.self) { collectionOpen = $0 }
         .tabBarMinimizeBehavior(.onScrollDown)
         .task(id: phase == .active && remote.previewLink != nil) {
@@ -133,7 +135,7 @@ struct Immersive: View {
                         close: { playerOpen = false }, connection: { playerInfo = true },
                         sound: { playerSound = true })
                 .tint(.white)
-                .overlay(alignment: .top) { noticeBanner.padding(.top, 32) }
+                .overlay(alignment: .top) { noticeBanner.padding(.top, UIDevice.current.userInterfaceIdiom == .pad ? 90 : 32) }
         } else {
             playerContent(.player)
         }

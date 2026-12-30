@@ -55,12 +55,11 @@ struct MusicPlayer: View {
                 Group {
                     if UIDevice.current.userInterfaceIdiom == .pad,
                        proxy.size.width >= 740, proxy.size.height >= 560 {
-                        tablet(proxy.size, edge: edge)
+                        tablet(CGSize(width: width, height: height), edge: edge)
                     } else {
-                        content(proxy)
+                        content(proxy).padding(edge)
                     }
                 }
-                    .padding(edge)
                     .frame(width: width, height: height)
                     .background(Color(white: 0.075))
                     .animation(.easeOut(duration: 0.16).delay(0.19)) { layer in
@@ -101,7 +100,6 @@ struct MusicPlayer: View {
             AudioQualitySheet(remote: remote)
                 .presentationDetents([.height(350), .large])
                 .presentationDragIndicator(.visible)
-                .presentationBackground(.ultraThinMaterial)
         }
     }
 
@@ -142,128 +140,175 @@ struct MusicPlayer: View {
     @State private var padVolume = false
     @AppStorage("motionCovers") private var animatedArtwork = true
 
+    @Namespace private var padGlassSpace
+    @State private var padSelection: PlayerPanel?
+    @State private var padSelectionStyle: PadStyle?
+    private var stageMotion: Animation? {
+        reduce ? nil : .spring(duration: 0.46, bounce: 0.035)
+    }
+
+    private func padStyleBinding(landscape: Bool) -> Binding<PadStyle> {
+        Binding(get: { landscape ? landscapeStyle : portraitStyle }, set: { next in
+            guard next != (landscape ? landscapeStyle : portraitStyle) else { return }
+            withAnimation(stageMotion) {
+                padSelection = nil
+                padSelectionStyle = nil
+                padVolume = false
+                if landscape { landscapeStyle = next } else { portraitStyle = next }
+            }
+        })
+    }
+
+    private func selectPadPanel(_ panel: PlayerPanel, style: PadStyle) {
+        withAnimation(stageMotion) {
+            padSelectionStyle = style
+            padSelection = panel
+        }
+    }
+
     private func tablet(_ size: CGSize, edge: EdgeInsets) -> some View {
         let landscape = size.width > size.height
         let style = landscape ? landscapeStyle : portraitStyle
-        let panel = selection ?? style.initialPanel(hasLyrics: hasLyrics)
-        let layout = PadLayout(size: size, style: style, panel: panel)
-        let w = size.width + edge.leading + edge.trailing
-        let h = size.height + edge.top + edge.bottom
-        return ZStack {
-            ArtworkMesh(cover: remote.cover, meter: remote.meter, playing: playing,
-                        visible: active, shade: 0.05)
-                .saturation(1.3)
-                .frame(width: w, height: h)
-                .offset(x: (edge.trailing - edge.leading) / 2, y: (edge.bottom - edge.top) / 2)
-            if style == .minimal { PadWaves(playing: playing && active) }
-            if style == .spectrum {
-                PadSpectrum(remote: remote, playing: playing && active).slot(layout.stage)
-            }
+        let chosen = padSelectionStyle == style ? padSelection : nil
+        let panel = chosen ?? style.initialPanel(hasLyrics: hasLyrics)
+        let layout = PadLayout(size: size, style: style, panel: panel,
+                               top: edge.top, bottom: edge.bottom,
+                               leading: edge.leading, trailing: edge.trailing)
+        return ZStack(alignment: .topLeading) {
             Color.clear.contentShape(Rectangle()).gesture(dismissDrag)
-            padArtwork(layout, edge: edge)
+            if style == .minimal {
+                PadWaves(playing: playing && active).transition(.opacity)
+            }
+            if style == .spectrum {
+                PadSpectrum(remote: remote, playing: playing && active)
+                    .slot(layout.stage).transition(.opacity)
+            }
+            padArtwork(layout)
+            if style == .one {
+                oneControls(layout)
+                    .slot(layout.controlsFrame)
+                    .transition(padReveal(bottom: true))
+            }
             if panel != .artwork {
                 padPanel(panel, layout: layout)
                     .slot(layout.details)
-                    .transition(.opacity.combined(with: .scale(scale: reduce ? 1 : 0.94)))
+                    .transition(padReveal(bottom: layout.stacked))
             }
-            if style == .sonoma {
-                HStack(spacing: 0) {
-                    padSong
-                    Transport(remote: remote, state: state, primaryOnly: true, compact: true)
-                        .frame(width: 132).disabled(busy)
+            GlassEffectContainer(spacing: 6) {
+                ZStack(alignment: .topLeading) {
+                    if style == .sonoma {
+                        sonomaControls(layout)
+                            .slot(layout.songFrame)
+                            .transition(.opacity)
+                    }
+                    padOverlays(layout, landscape: landscape, panel: panel)
                 }
-                    .frame(width: min(416, layout.stage.width - 36))
-                    .background { padGlass(12) }
-                    .position(x: layout.stage.midX, y: layout.stage.maxY - (layout.stacked ? 32 : (layout.split || layout.canvas.width >= 960 ? 46 : 94)))
             }
-            padOverlays(layout, landscape: landscape, panel: panel)
         }
         .frame(width: size.width, height: size.height)
+        .background {
+            // Background and video never participate in measuring the controls.
+            ArtworkMesh(cover: remote.cover, meter: remote.meter, playing: playing,
+                        visible: active, shade: 0.05)
+                .saturation(1.3)
+        }
         .foregroundStyle(.white)
-        .onChange(of: style) { _, _ in selection = nil }
-        .animation(reduce ? nil : .smooth(duration: 0.40), value: panel)
-        .animation(fade, value: style)
+        .animation(stageMotion, value: panel)
+        .animation(stageMotion, value: style)
+        .sensoryFeedback(.selection, trigger: padSelection)
     }
 
-    @ViewBuilder private func padArtwork(_ layout: PadLayout, edge: EdgeInsets) -> some View {
+    private func padReveal(bottom: Bool) -> AnyTransition {
+        guard !reduce else { return .opacity }
+        let move = AnyTransition.offset(x: bottom ? 0 : 24, y: bottom ? 18 : 0)
+        return .asymmetric(insertion: .opacity.combined(with: move), removal: .opacity)
+    }
+
+    // One mounted player across every style. Moving the cover or revealing
+    // lyrics must not restart the loop or briefly install a second player.
+    private func padArtwork(_ layout: PadLayout) -> some View {
         let style = layout.style
-        let stage = layout.stage
-        let side = layout.side
-        if style.edgeArtwork {
-            // Keep the square intact behind the side mask. Only the exposed
-            // edge fades in Sonoma, where the left side touches the display.
-            let full = side + edge.top + (layout.stacked ? 0 : edge.bottom)
-            let left = style == .sonoma && layout.split
-            let width = min(full, stage.width + (layout.split ? edge.leading : 0))
-            let lead: CGFloat = left ? 0 : 0.22
-            let top = layout.stacked ? -edge.top / 2 : (edge.bottom - edge.top) / 2
-            tabletArt(side: full, radius: 0)
-                .frame(width: width, height: full)
-                .clipped()
-                .mask {
-                    LinearGradient(stops: [
-                        .init(color: left ? .white : .clear, location: 0),
-                        .init(color: .white, location: lead),
-                        .init(color: .white, location: left ? 0.60 : 0.78),
-                        .init(color: .clear, location: 1)
-                    ], startPoint: .leading, endPoint: .trailing)
-                }
-                .mask {
-                    let dissolve = layout.stacked || side < stage.height - 1
-                    LinearGradient(colors: [.white, dissolve ? .clear : .white],
-                                   startPoint: UnitPoint(x: 0.5, y: 0.79), endPoint: .bottom)
-                }
-                .position(x: stage.midX - (layout.split ? edge.leading / 2 : 0), y: stage.midY + top)
-                .allowsHitTesting(false)
-        } else if style == .one {
-            VStack(spacing: 0) {
-                tabletArt(side: side, radius: max(6, side * 0.018))
-                    .shadow(color: .black.opacity(0.18), radius: 16, y: 7)
-                    .simultaneousGesture(dismissDrag)
-                VStack(spacing: 0) {
-                    Spacer(minLength: 0)
-                    title(compact: side < 385)
-                    Spacer(minLength: 0)
-                    MusicSlider(remote: remote, state: state, volume: false) { audioDetails = true }
-                    Transport(remote: remote, state: state)
-                        .frame(height: 56).disabled(busy)
-                    Spacer(minLength: 0)
-                }
-                .frame(width: max(260, side), height: layout.controlsHeight)
+        let portrait = layout.canvas.height >= layout.canvas.width
+        let useTall = style.edgeArtwork && portrait
+        let url = motion.flatMap { useTall ? $0 : (state.squareCover ?? $0) }
+        let aspect: CGFloat = url != nil && url != state.squareCover ? 0.75 : 1
+        let rect = layout.artwork(aspect: aspect)
+        let image = remote.preview?.cover.flatMap { remote.thumbnails[$0] } ?? remote.artwork
+        let radius = style.edgeArtwork ? 0 : rect.width * (style == .minimal ? 0.027 : 0.018)
+        let shade: Double = style.edgeArtwork ? 0 : (style == .classic || style == .one ? 0.18 : 0.38)
+        return ZStack {
+            if let image {
+                Image(uiImage: image).resizable().scaledToFit()
+                    .id(ObjectIdentifier(image)).transition(.opacity)
+            } else {
+                Image(systemName: "music.note").resizable().scaledToFit()
+                    .scaleEffect(0.30).foregroundStyle(.secondary)
             }
-            .position(x: stage.midX, y: stage.midY + (layout.stacked ? 14 : stage.height * 0.018))
-        } else {
-            tabletArt(side: side, radius: style == .minimal ? side * 0.027 : side * 0.014)
-                .shadow(color: .black.opacity(style == .classic ? 0.17 : 0.43),
-                        radius: side * 0.068, y: side * 0.036)
-                .position(x: stage.midX, y: stage.midY)
-                .allowsHitTesting(false)
-        }
-    }
-
-    private func tabletArt(side: CGFloat, radius: CGFloat) -> some View {
-        ZStack {
-            Sleeve(image: remote.preview?.cover.flatMap { remote.thumbnails[$0] } ?? remote.artwork,
-                   radius: radius)
-            if let motion, remote.preview == nil {
-                let url = state.squareCover ?? motion
-                MotionCover(url: url, playing: playing && active, onDisplay: { _ in },
-                            square: url == state.squareCover)
+            if let url {
+                MotionCover(url: url, playing: playing && active && remote.preview == nil,
+                            onDisplay: { _ in }, aspectFit: true)
                     .id(url)
+                    .opacity(remote.preview == nil ? 1 : 0)
+                    .transition(.opacity)
             }
         }
-        .frame(width: side, height: side)
-        .clipShape(.rect(cornerRadius: radius))
-        .accessibilityHidden(true)
+        .frame(width: rect.width, height: rect.height)
+        .clipShape(.rect(cornerRadius: radius, style: .continuous))
+        .mask { padFade(rect, layout: layout) }
+        .shadow(color: .black.opacity(shade), radius: rect.width * 0.056, y: rect.width * 0.031)
+        .position(x: rect.midX, y: rect.midY)
+        .animation(reduce ? nil : .easeInOut(duration: 0.32), value: image.map(ObjectIdentifier.init))
+        .animation(fade, value: url)
+        .allowsHitTesting(false).accessibilityHidden(true)
     }
 
-    private func padGlass(_ radius: CGFloat) -> some View {
-        let shape = RoundedRectangle(cornerRadius: radius, style: .continuous)
-        return shape.fill(opaque ? Color(white: 0.11) : .black.opacity(0.36))
-            .background(.ultraThinMaterial, in: shape)
-            .overlay(shape.strokeBorder(.white.opacity(0.16), lineWidth: 0.75))
-            .shadow(color: .black.opacity(0.17), radius: 9, y: 4)
-            .allowsHitTesting(false)
+    // Feather only edges exposed to the mesh. With a fitted image in a
+    // short or narrow stage, that includes the top as well as the bottom.
+    private func padFade(_ rect: CGRect, layout: PadLayout) -> some View {
+        let soft = layout.style.edgeArtwork
+        let left = soft && rect.minX > 1
+        let right = soft && rect.maxX < layout.canvas.maxX - 1
+        let top = soft && rect.minY > 1
+        let bottom = soft && rect.maxY < layout.canvas.maxY - 1
+        return LinearGradient(stops: [
+            .init(color: left ? .clear : .white, location: 0),
+            .init(color: .white, location: 0.13),
+            .init(color: .white, location: 0.87),
+            .init(color: right ? .clear : .white, location: 1)
+        ], startPoint: .leading, endPoint: .trailing)
+        .mask {
+            LinearGradient(stops: [
+                .init(color: top ? .clear : .white, location: 0),
+                .init(color: .white, location: 0.11),
+                .init(color: .white, location: 0.89),
+                .init(color: bottom ? .clear : .white, location: 1)
+            ], startPoint: .top, endPoint: .bottom)
+        }
+    }
+
+    private func oneControls(_ layout: PadLayout) -> some View {
+        VStack(spacing: 0) {
+            Spacer(minLength: 0)
+            title(compact: layout.controlsFrame.width < 385)
+            Spacer(minLength: 0)
+            MusicSlider(remote: remote, state: state, volume: false) { audioDetails = true }
+            Transport(remote: remote, state: state)
+                .frame(height: 56).disabled(busy)
+            Spacer(minLength: 0)
+        }
+    }
+
+    private func sonomaControls(_ layout: PadLayout) -> some View {
+        HStack(spacing: 0) {
+            padSong
+            Divider().frame(height: 26).padding(.horizontal, 4)
+            Transport(remote: remote, state: state, primaryOnly: true, compact: true)
+                .frame(width: 132).disabled(busy)
+        }
+        .padding(.horizontal, 12)
+        .frame(width: layout.songFrame.width, height: layout.songFrame.height)
+        .glassEffect(.regular, in: Capsule())
+        .glassEffectID("transport", in: padGlassSpace)
     }
 
     private func padPanel(_ panel: PlayerPanel, layout: PadLayout) -> some View {
@@ -298,7 +343,7 @@ struct MusicPlayer: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .clipShape(.rect(cornerRadius: glass ? radius : 0))
-        .background { if glass { padGlass(radius) } }
+        .glassEffect(glass ? .regular : .identity, in: .rect(cornerRadius: radius))
     }
 
     private var padTiming: some View {
@@ -306,7 +351,7 @@ struct MusicPlayer: View {
             Image(systemName: "clock").frame(width: 44, height: 44)
         }
         .buttonStyle(.plain).accessibilityLabel("Lyric timing")
-        .background { padGlass(22) }
+        .glassEffect(.regular.interactive(), in: Circle())
     }
 
     private func padOverlays(_ layout: PadLayout, landscape: Bool, panel: PlayerPanel) -> some View {
@@ -319,10 +364,10 @@ struct MusicPlayer: View {
                     Image(systemName: "xmark").frame(width: 44, height: 44)
                 }
                 .accessibilityLabel("Minimise Now Playing")
-                .background { padGlass(22) }
+                .glassEffect(.regular.interactive(), in: Circle())
                 HStack(spacing: 0) {
                     Menu {
-                        PadStylePicker(selection: landscape ? $landscapeStyle : $portraitStyle)
+                        PadStylePicker(selection: padStyleBinding(landscape: landscape))
                             .pickerStyle(.inline)
                         Divider()
                         Toggle("Animated artwork", isOn: $animatedArtwork)
@@ -333,24 +378,29 @@ struct MusicPlayer: View {
                     }
                     .accessibilityLabel("Immersive style, " + style.rawValue)
                     padButton("rectangle.inset.filled", "Show artwork only", selected: panel == .artwork) {
-                        selection = .artwork
+                        selectPadPanel(.artwork, style: style)
                     }
-                    padToggle(.lyrics, "quote.bubble", "Lyrics", panel)
+                    padToggle(.lyrics, "quote.bubble", "Lyrics", panel, style)
                 }
-                .background { padGlass(22) }
+                .padding(.horizontal, 4)
+                .glassEffect(.regular.interactive(), in: Capsule())
                 Spacer(minLength: 0)
                 if remote.offline {
                     Button("Reconnect") { remote.reload() }
                         .padding(.horizontal, 14).frame(height: 44)
-                        .background { padGlass(22) }
+                        .glassEffect(.regular.interactive(), in: Capsule())
                 }
                 if floating {
-                    MusicSlider(remote: remote, state: state, volume: true)
-                        .frame(width: 135).padding(.horizontal, 14)
-                        .background { padGlass(22) }
+                    TrackSlider(remote: remote, state: state, volume: true).disabled(busy)
+                        .frame(width: 166).padding(.horizontal, 16)
+                        .glassEffect(.regular, in: Capsule())
+                        .glassEffectID("volume", in: padGlassSpace)
+                        .glassEffectTransition(.materialize)
                 }
             }
-            .padding(.horizontal, 18).padding(.top, 10)
+            .padding(.leading, layout.leadingGap)
+            .padding(.trailing, layout.trailingGap)
+            .padding(.top, layout.headerTop)
             Spacer(minLength: 0)
             if floating || classic {
                 HStack(spacing: 8) {
@@ -358,27 +408,32 @@ struct MusicPlayer: View {
                     if panel == .lyrics && !layout.stacked && state.assets?.lyrics?.timed == true {
                         padTiming
                     }
-                    padTools(panel)
-                        .background { padGlass(22) }
+                    padTools(panel, style)
+                        .padding(.horizontal, 4)
+                        .glassEffect(.regular.interactive(), in: Capsule())
+                        .glassEffectID("panelTools", in: padGlassSpace)
                 }
-                .padding(.trailing, 18).padding(.bottom, classic ? 6 : 12)
+                .padding(.trailing, layout.trailingGap).padding(.bottom, classic ? 12 : 0)
             }
             if !floating {
-                padRail(layout, panel: panel).padding(.bottom, classic ? 0 : 14)
+                padRail(layout, panel: panel)
+                    .offset(x: (layout.leadingGap - layout.trailingGap) / 2)
             }
         }
-        .font(.system(size: 16, weight: .medium))
+        .padding(.bottom, layout.bottomGap)
+        .frame(width: layout.canvas.width, height: layout.canvas.height)
+        .font(.system(size: 17, weight: .medium))
         .buttonStyle(.plain)
-        .sensoryFeedback(.selection, trigger: selection)
     }
 
     private func padButton(_ symbol: String, _ label: String, selected: Bool = false,
                            perform: @escaping () -> Void) -> some View {
         Button(action: perform) {
             Image(systemName: symbol)
-                .foregroundStyle(selected ? Color.cyan : Color.white.opacity(0.9))
-                .frame(width: 34, height: 32)
-                .background(.white.opacity(selected ? 0.12 : 0), in: Capsule())
+                .symbolVariant(selected ? .fill : .none)
+                .foregroundStyle(selected ? Color.cyan : Color.white)
+                .contentTransition(.symbolEffect(.replace))
+                .symbolEffect(.bounce, options: .nonRepeating, value: selected && !reduce)
                 .frame(width: 44, height: 44).contentShape(Rectangle())
         }
         .accessibilityLabel(label)
@@ -386,17 +441,17 @@ struct MusicPlayer: View {
     }
 
     private func padToggle(_ target: PlayerPanel, _ symbol: String, _ label: String,
-                           _ current: PlayerPanel) -> some View {
+                           _ current: PlayerPanel, _ style: PadStyle) -> some View {
         padButton(symbol, label, selected: current == target) {
             if target == .lyrics && current != target && !hasLyrics { remote.retryLyrics() }
-            selection = current.toggling(target)
+            selectPadPanel(current.toggling(target), style: style)
         }
     }
 
-    private func padTools(_ panel: PlayerPanel) -> some View {
+    private func padTools(_ panel: PlayerPanel, _ style: PadStyle) -> some View {
         HStack(spacing: 0) {
-            padToggle(.lyrics, "quote.bubble", "Lyrics", panel)
-            padToggle(.queue, "list.bullet", "Playing Next", panel)
+            padToggle(.lyrics, "quote.bubble", "Lyrics", panel, style)
+            padToggle(.queue, "list.bullet", "Playing Next", panel, style)
             padButton("slider.horizontal.3", "Sound settings", perform: sound)
         }
     }
@@ -404,12 +459,11 @@ struct MusicPlayer: View {
     private var padSong: some View {
         HStack(spacing: 0) {
             MusicSlider(remote: remote, state: state, volume: false, compact: true)
-                .padding(.leading, 12)
-            PlaybackWave(meter: remote.meter, playing: playing && active && !busy)
-                .padding(.leading, 7)
+                .padding(.leading, 10)
             Button { remote.send("favourite", from: state) } label: {
                 Image(systemName: state.favourite == true ? "star.fill" : "star")
-                    .font(.system(size: 14, weight: .medium))
+                    .font(.system(size: 16, weight: .medium))
+                    .contentTransition(.symbolEffect(.replace))
                     .frame(width: 44, height: 44).contentShape(Rectangle())
             }
             .accessibilityLabel(state.favourite == true ? "Remove from Favourites" : "Add to Favourites")
@@ -421,7 +475,7 @@ struct MusicPlayer: View {
 
     private func padRail(_ layout: PadLayout, panel: PlayerPanel) -> some View {
         let classic = layout.style == .classic
-        let roomy = layout.railWidth >= 850
+        let roomy = layout.railWidth >= 900
         return HStack(spacing: 6) {
             Transport(remote: remote, state: state, compact: true)
                 .frame(width: 220).disabled(busy)
@@ -434,23 +488,24 @@ struct MusicPlayer: View {
             Spacer(minLength: 0)
             padSong
                 .frame(maxWidth: classic ? layout.railWidth * 0.40 : 390)
-                .background(.black.opacity(0.19), in: .rect(cornerRadius: 9))
+
             Spacer(minLength: 0)
             if classic {
-                MusicSlider(remote: remote, state: state, volume: true).frame(width: 135)
+                TrackSlider(remote: remote, state: state, volume: true).disabled(busy).frame(width: 135)
                 padButton("waveform", "Audio quality") { audioDetails = true }
             } else {
                 padButton("speaker.wave.2.fill", "Cider volume") { padVolume = true }
                     .popover(isPresented: $padVolume) {
-                        MusicSlider(remote: remote, state: state, volume: true)
+                        TrackSlider(remote: remote, state: state, volume: true).disabled(busy)
                             .padding().frame(width: 260)
                     }
-                padTools(panel)
+                padTools(panel, layout.style)
             }
         }
         .padding(.horizontal, classic ? 18 : 12)
         .frame(width: layout.railWidth, height: 56)
-        .background { padGlass(classic ? 0 : 28) }
+        .glassEffect(.regular, in: Capsule())
+        .glassEffectID("transport", in: padGlassSpace)
     }
 
     private func content(_ proxy: GeometryProxy) -> some View {
@@ -583,7 +638,7 @@ struct MusicPlayer: View {
                 Sleeve(image: image, radius: radius)
                 if !layout.wide, let square {
                     MotionCover(url: square, playing: playing && active && preview == nil,
-                                onDisplay: { _ in }, square: true)
+                                onDisplay: { _ in }, aspectFit: true)
                         .id(square)
                         .opacity(preview == nil ? 1 : 0)
                         .transition(.opacity)
@@ -770,7 +825,7 @@ struct MusicPlayer: View {
                         if state.repeat == "one" || state.repeat == "all" || state.shuffle == true {
                             Image(systemName: state.repeat == "one" ? "repeat.1" : state.repeat == "all" ? "repeat" : "shuffle")
                                 .font(.system(size: 10, weight: .bold)).frame(width: 19, height: 19)
-                                .background(.thinMaterial, in: Circle()).offset(x: 10, y: -7)
+                                .glassEffect(.regular, in: Circle()).offset(x: 10, y: -7)
                         }
                     }
                 }
@@ -885,7 +940,7 @@ private struct LandscapeFilm: View {
     var body: some View {
         MotionCover(url: url, playing: playing, onDisplay: { displayed in
             if displayed { ready = url } else if ready == url { ready = nil }
-        }, square: square)
+        }, aspectFit: square)
         .clipped()
         .overlay {
             Rectangle().fill(.ultraThinMaterial)
@@ -1113,17 +1168,21 @@ private struct MusicSlider: View {
     }
     private var byline: String {
         if let artist = remote.preview?.artist { return artist }
+        if !state.artist.isEmpty && state.album.localizedCaseInsensitiveContains(state.title) {
+            return state.artist
+        }
         return [state.artist, state.album].filter { !$0.isEmpty }.joined(separator: " – ")
     }
 
     private func caption(_ sample: Double, dragging: Bool) -> some View {
         VStack(alignment: .leading, spacing: 1) {
             PlayerLabel(value: songName, animate: !reduce && state.state == .playing)
-                .font(.system(size: 13, weight: .semibold))
+                .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(.white)
-            Text(verbatim: dragging ? clock(sample) + " / " + clock(state.duration) : byline)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(.white.opacity(0.75)).lineLimit(1)
+            PlayerLabel(value: dragging ? clock(sample) + " / " + clock(state.duration) : byline,
+                        animate: !dragging && !reduce && state.state == .playing)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.white.opacity(0.80))
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.top, 2)

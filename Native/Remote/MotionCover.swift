@@ -7,12 +7,12 @@ struct MotionCover: UIViewRepresentable {
     let url: URL
     let playing: Bool
     let onDisplay: (Bool) -> Void
-    var square = false
+    var aspectFit = false
 
     func makeUIView(context: Context) -> CoverLayer {
         let view = CoverLayer()
         view.setPlaying(playing)
-        view.prepare(url, square: square, onDisplay: onDisplay)
+        view.prepare(url, aspectFit: aspectFit, onDisplay: onDisplay)
         return view
     }
 
@@ -39,11 +39,11 @@ struct MotionCover: UIViewRepresentable {
             if next { surface.player?.play() } else { surface.player?.pause() }
         }
 
-        func prepare(_ url: URL, square: Bool, onDisplay: @escaping (Bool) -> Void) {
+        func prepare(_ url: URL, aspectFit: Bool, onDisplay: @escaping (Bool) -> Void) {
             isUserInteractionEnabled = false
             isOpaque = false
             alpha = 0
-            surface.videoGravity = square ? .resizeAspect : .resizeAspectFill
+            surface.videoGravity = aspectFit ? .resizeAspect : .resizeAspectFill
             loading = Task { [weak self] in
                 let asset = AVURLAsset(url: url)
                 do {
@@ -63,7 +63,8 @@ struct MotionCover: UIViewRepresentable {
                         Task { @MainActor in
                             guard let self, self.surface.player != nil else { return }
                             onDisplay(self.surface.isReadyForDisplay)
-                            UIView.animate(withDuration: 0.45) {
+                            UIView.animate(withDuration: UIAccessibility.isReduceMotionEnabled ? 0 : 0.32,
+                                           delay: 0, options: [.beginFromCurrentState, .curveEaseInOut]) {
                                 self.alpha = self.surface.isReadyForDisplay ? 1 : 0
                             }
                         }
