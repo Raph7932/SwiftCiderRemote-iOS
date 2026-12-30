@@ -55,6 +55,42 @@ final class PadLayoutTests: XCTestCase {
         }
     }
 
+    func testWashExtendsPastEachExposedEdgeWithoutMovingTheFocus() {
+        for window in windows {
+            for style in PadStyle.allCases {
+                for panel in [PlayerPanel.artwork, .lyrics, .queue] {
+                    let layout = PadLayout(size: window.size, style: style, panel: panel)
+                    for aspect: CGFloat in [0.75, 1] {
+                        let art = layout.artwork(aspect: aspect)
+                        let wash = layout.washFrame(behind: art)
+                        XCTAssertTrue(wash.insetBy(dx: -0.001, dy: -0.001).contains(layout.canvas))
+                        XCTAssertEqual(wash.midX, art.midX, accuracy: 0.001)
+                        XCTAssertEqual(wash.midY, art.midY, accuracy: 0.001)
+                        XCTAssertLessThanOrEqual(wash.width, window.size.width * 2)
+                        XCTAssertLessThanOrEqual(wash.height, window.size.height * 2)
+                    }
+                }
+            }
+        }
+    }
+
+    func testWideControlsUseAvailableSpaceAndClearThePanelButtons() {
+        let large = CGSize(width: 1376, height: 1032)
+        let rail = PadLayout(size: large, style: .solarium, panel: .artwork)
+        XCTAssertGreaterThan(rail.railWidth, large.width * 0.8)
+        let floating = PadLayout(size: large, style: .sonoma, panel: .artwork)
+        XCTAssertGreaterThan(floating.songFrame.width, large.width * 0.5)
+        for window in windows {
+            let layout = PadLayout(size: window.size, style: .sonoma, panel: .artwork,
+                                   top: window.top, bottom: window.bottom,
+                                   leading: window.leading, trailing: window.trailing)
+            let buttons = CGRect(x: window.size.width - layout.trailingGap - 140,
+                                 y: window.size.height - layout.bottomGap - 44,
+                                 width: 140, height: 44)
+            XCTAssertFalse(layout.songFrame.intersects(buttons))
+        }
+    }
+
     func testControlsAndPanelsRespectWindowInsets() {
         for window in windows {
             let safe = CGRect(x: window.leading, y: window.top,

@@ -909,6 +909,26 @@ final class ProtocolTests: XCTestCase {
         XCTAssertFalse(clock.locked(106))
     }
 
+    func testLateClockTicksNeverJumpOrReverseTheSyllableSweep() throws {
+        let playing = try load(["state":"playing","time":10.0])
+        for drift in [-0.19, 0.19] {
+            var clock = PlaybackClock()
+            clock.snapshot(playing, now: 100, roundTrip: 0, workMS: 0, sampleMS: 0, event: true, reset: true)
+            clock.tick(ClockPoint(context: "track-A", time: 11 + drift, ageMS: 0, rate: 1), now: 101)
+            var last = try XCTUnwrap(clock.position(at: 101, duration: nil))
+            XCTAssertEqual(last, 11, accuracy: 0.0001)
+            for i in 1...120 {
+                let time = try XCTUnwrap(clock.position(at: 101 + Double(i) / 120, duration: nil))
+                XCTAssertGreaterThan(time - last, 0.005)
+                XCTAssertLessThan(time - last, 0.012)
+                last = time
+            }
+            XCTAssertEqual(last, 12 + drift, accuracy: 0.0001)
+            clock.tick(ClockPoint(context: "track-A", time: 40, ageMS: 0, rate: 1), now: 102)
+            XCTAssertEqual(try XCTUnwrap(clock.position(at: 102, duration: nil)), 40, accuracy: 0.0001)
+        }
+    }
+
     func testWordsStayOnThePlaybackClock() throws {
         let json = ": sync {\"context\":\"\(String(repeating: "a", count: 48))\",\"time\":6,\"ageMS\":10,\"rate\":1}"
         XCTAssertNotNil(ClockPoint.parse(json))
