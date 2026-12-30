@@ -74,14 +74,50 @@ struct SavedPC {
     }
 }
 
+// Six RMS levels, bass first. The presence bit keeps a measured rest distinct
+// from an absent or expired frame. No sample data crosses the bridge.
+struct BandFrame: Equatable, Sendable {
+    let packed: UInt64
+
+    init?(_ line: String) {
+        guard line.hasPrefix(": bands "), (19...31).contains(line.utf8.count) else { return nil }
+        let fields = line.dropFirst(8).split(separator: " ", omittingEmptySubsequences: false)
+        guard fields.count == 6 else { return nil }
+        var value: UInt64 = 1 << 48
+        for (index, field) in fields.enumerated() {
+            guard (1...3).contains(field.utf8.count),
+                  field.utf8.allSatisfy({ (48...57).contains($0) }),
+                  let level = UInt8(field) else { return nil }
+            value |= UInt64(level) << (8 * index)
+        }
+        packed = value
+    }
+
+    var levels: [Double] {
+        (0..<6).map { Double((packed >> (8 * $0)) & 255) / 255.0 }
+    }
+}
+
 // Read on the UI's animation clock. Meter frames never invalidate the player,
 // replace tickets or start API reads.
 final class MusicEnvelope {
     private var last: Double?
-    // Short peak history, oldest on the left. No oscillator or local audio.
+    private var spectrum: (frame: BandFrame, time: Double)?
+    // Older helpers deliver only a short peak history, oldest on the left.
     private var bars = Array(repeating: 0.0, count: 7)
 
+    func acceptBands(_ frame: BandFrame, at time: Double) {
+        guard time.isFinite else { return }
+        spectrum = (frame, time)
+    }
+
+    func bands(at time: Double) -> BandFrame? {
+        guard let spectrum, time >= spectrum.time, time - spectrum.time < 0.18 else { return nil }
+        return spectrum.frame
+    }
+
     func waveform(at time: Double) -> [Double] {
+        if let frame = bands(at: time) { return frame.levels }
         guard fresh(at: time), let last else { return Array(repeating: 0, count: bars.count) }
         let decay = exp(-max(0, time - last - 0.06) / 0.08)
         return bars.map { $0 * decay }
@@ -105,6 +141,11 @@ final class MusicEnvelope {
     }
 
     func reset() {
+        spectrum = nil
+        resetHistory()
+    }
+
+    private func resetHistory() {
         last = nil
         peak = 0
         smooth = 0
@@ -113,7 +154,7 @@ final class MusicEnvelope {
     }
 
     func accept(_ value: UInt8, at time: Double) {
-        if !fresh(at: time) { reset() }
+        if !fresh(at: time) { resetHistory() }
         let dt = min(0.1, max(0.001, time - (last ?? (time - 0.033))))
         last = time
         let x = Double(value) / 255
