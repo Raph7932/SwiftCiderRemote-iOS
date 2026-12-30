@@ -349,16 +349,19 @@ final class Bridge {
         return try await read(authenticated("command", body: body))
     }
 
-    func watch(level: (UInt8) -> Void, sync: (ClockPoint) -> Void, receive: (EventHint) -> Void) async throws {
+    func watch(wantsBands: Bool, level: (UInt8) -> Void, bands: (BandFrame) -> Void,
+               sync: (ClockPoint) -> Void, receive: (EventHint) -> Void) async throws {
         var request = authenticated("events")
         request.setValue("1", forHTTPHeaderField: "X-Cider-Clock")
         request.setValue("1", forHTTPHeaderField: "X-Cider-Meter")
+        if wantsBands { request.setValue("1", forHTTPHeaderField: "X-Cider-Bands") }
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         let (stream, response) = try await session.bytes(for: request)
         _ = try checked(response, type: "text/event-stream")
         for try await line in stream.lines {
             try Task.checkCancellation()
             if let sample = MusicEnvelope.parse(line) { level(sample) }
+            else if wantsBands, let frame = BandFrame(line) { bands(frame) }
             else if let point = ClockPoint.parse(line) { sync(point) }
             else if let hint = EventHint.parse(line) { receive(hint) }
         }

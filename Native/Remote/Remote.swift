@@ -60,6 +60,7 @@ final class Remote {
     private var expires = ContinuousClock.now
     private var stream: Task<Void, Never>?
     private var streamID = 0
+    @ObservationIgnored private var requestedBands = false
     private var refresh: Task<Void, Never>?
     private var wake: Task<Void, Never>?
     private var write: Task<Void, Never>?
@@ -237,7 +238,7 @@ final class Remote {
     }
 
     func systemPlaybackEnded() {
-        guard !active else { return }
+        if active { updateBandSubscription(); return }
         closeFeed()
         wake?.cancel()
         wake = nil
@@ -298,21 +299,46 @@ final class Remote {
         openFeed(link)
     }
 
+    private var wantsBands: Bool {
+        #if PRIVATE_PLAYER
+        return remembered && systemPlayer.receivingPeaks
+        #else
+        return false
+        #endif
+    }
+
+    // The subscription is negotiated once per connection. Replace it only
+    // when a muted output starts or stops, never on an ordinary scene change.
+    func updateBandSubscription() {
+        guard stream != nil, requestedBands != wantsBands, let link = bridge else { return }
+        closeFeed()
+        if paired && !denied { openFeed(link) }
+    }
+
     private func openFeed(_ link: Bridge) {
         // The helper permits one event stream per device. Keep the same feed
         // across scene changes while invalidating foreground-only operations.
         guard stream == nil, active || needsLockedLevels else { return }
+        let withBands = wantsBands
+        requestedBands = withBands
         streamID &+= 1
         let token = streamID
         stream = Task {
             var retry = 0
             while streamID == token && !Task.isCancelled {
                 do {
-                    try await link.watch(level: { sample in
+                    try await link.watch(wantsBands: withBands, level: { sample in
                         guard self.streamID == token, !self.offline, self.state?.state == .playing else { return }
                         self.meter.accept(sample, at: ProcessInfo.processInfo.systemUptime)
                         #if PRIVATE_PLAYER
                         self.systemPlayer.acceptPeak(sample)
+                        #endif
+                    }, bands: { frame in
+                        #if PRIVATE_PLAYER
+                        guard self.streamID == token, self.wantsBands, !self.offline,
+                              self.state?.state == .playing else { return }
+                        self.meter.acceptBands(frame, at: ProcessInfo.processInfo.systemUptime)
+                        self.systemPlayer.acceptBands(frame)
                         #endif
                     }, sync: { point in
                         guard self.streamID == token, self.active, !self.offline,

@@ -45,6 +45,7 @@ final class SystemPlayer {
     var receivingPeaks: Bool { keeping && peakPlayer != nil }
 
     func acceptPeak(_ peak: UInt8) { peakPlayer?.accept(peak) }
+    func acceptBands(_ frame: BandFrame) { peakPlayer?.acceptBands(frame.packed) }
     func resetPeaks() { peakPlayer?.reset() }
 
     func setLiveWaveform(_ value: Bool) {
@@ -52,6 +53,7 @@ final class SystemPlayer {
         liveWaveform = value
         UserDefaults.standard.set(value, forKey: Self.waveformKey)
         if keeping && !startOutput() { stop("Couldn't switch audio output") }
+        owner?.updateBandSubscription()
     }
     private(set) var automatic = LockScreenStartup.automatic(in: .standard)
     private var retryAfter: TimeInterval = 0
@@ -334,6 +336,7 @@ final class SystemPlayer {
             guard startOutput() else { stop("Couldn't start audio"); return }
             owner = remote
             keeping = true
+            remote.updateBandSubscription()
             phoneVolume.attach(remote)
             status = "Listening for controls"
             publish(state, position: remote.position, cover: remote.artwork)
@@ -346,7 +349,9 @@ final class SystemPlayer {
         guard peakPlayer != nil else { return "Unavailable on this output" }
         guard loopRunning else { return "Stopped" }
         if remote.state?.state != .playing { return "Paused" }
-        return remote.meter.fresh(at: ProcessInfo.processInfo.systemUptime) ? "Live · 0% volume" : "Waiting for PC levels"
+        let now = ProcessInfo.processInfo.systemUptime
+        if remote.meter.bands(at: now) != nil { return "6 bands · 0% volume" }
+        return remote.meter.fresh(at: now) ? "Peak only · 0% volume" : "Waiting for PC levels"
     }
     #endif
 
@@ -436,7 +441,7 @@ struct LockScreenSettings: View {
             }
         } footer: {
             #if PRIVATE_PLAYER
-            Text("Live waveform uses Cider’s volume levels to drive a silent signal on this device. It keeps a connection to your PC while locked and may use extra data and battery. Tap the cover on the Lock Screen to expand it.")
+            Text("Your PC measures six frequency bands in Cider and sends only their levels. If unavailable, the waveform uses the overall peak. The app plays a muted signal and stays connected while locked, which may use extra data and battery. Tap the cover on the Lock Screen to expand it.")
             #else
             Text("For this session only. iOS may show the song and artwork while locked and pause other audio. Music stays on your PC. Controls may go idle while locked.")
             #endif

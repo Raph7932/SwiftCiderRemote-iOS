@@ -2,7 +2,7 @@
 import AudioToolbox
 import Foundation
 
-// One continuously running output queue. Only scalar levels ever arrive from
+// One continuously running output queue. Only numeric levels ever arrive from
 // the PC. Silence at the queue's volume control leaves device volume alone.
 final class MutedPeakPlayer {
     private static let rate = 24_000.0
@@ -15,6 +15,8 @@ final class MutedPeakPlayer {
         var signal = PeakSignal()
         var level: UInt8 = 0
         var sequence: UInt64 = 0
+        var bands: UInt64 = 0
+        var bandSequence: UInt64 = 0
         var closed = false
 
         func fill(_ queue: AudioQueueRef, _ buffer: AudioQueueBufferRef) {
@@ -24,7 +26,8 @@ final class MutedPeakPlayer {
                 count: MutedPeakPlayer.frames
             )
             if MutedPeakPlayer.isMuted(queue) {
-                signal.render(into: samples, sampleRate: MutedPeakPlayer.rate, level: level, sequence: sequence)
+                signal.render(into: samples, sampleRate: MutedPeakPlayer.rate,
+                              level: level, sequence: sequence, bands: bands, bandSequence: bandSequence)
             } else {
                 // Never submit a nonzero buffer if mute cannot be verified.
                 for i in samples.indices { samples[i] = 0 }
@@ -86,10 +89,20 @@ final class MutedPeakPlayer {
         }
     }
 
+    func acceptBands(_ bands: UInt64) {
+        guard bands >> 48 == 1 else { return }
+        worker.async { [renderer] in
+            renderer.bandSequence &+= 1
+            renderer.bands = bands
+        }
+    }
+
     func reset() {
         worker.async { [renderer] in
             renderer.level = 0
             renderer.sequence = 0
+            renderer.bands = 0
+            renderer.bandSequence = 0
             renderer.signal = PeakSignal()
         }
     }
